@@ -20,6 +20,8 @@ export class PianoAudioEngine {
   private ackResolve: ((msg: { ok: boolean }) => void) | null = null;
   private ready = false;
   private userMuted = false;
+  private masterGain: GainNode | null = null;
+  private masterVolume = 0.85;
 
   onAudioSuspendedWhilePlaying: (() => void) | null = null;
   onMicNote: ((type: "on" | "off", midi: number) => void) | null = null;
@@ -105,7 +107,10 @@ export class PianoAudioEngine {
         maxMemoryPages: isMobile ? 1024 : 2048,
       },
     });
-    this.worklet.connect(this.ctx.destination);
+    this.masterGain = this.ctx.createGain();
+    this.masterGain.gain.value = this.masterVolume;
+    this.worklet.connect(this.masterGain);
+    this.masterGain.connect(this.ctx.destination);
 
     const wasmReady = new Promise<boolean>((resolve) => {
       this.worklet!.port.onmessage = (ev) => {
@@ -193,6 +198,13 @@ export class PianoAudioEngine {
   setUserMonitorMuted(muted: boolean): void {
     this.userMuted = muted;
     this.worklet?.port.postMessage({ type: "set_user_mute", muted });
+  }
+
+  setMasterVolume(volume: number): void {
+    this.masterVolume = Math.max(0, Math.min(1, volume));
+    if (this.masterGain && this.ctx) {
+      this.masterGain.gain.setTargetAtTime(this.masterVolume, this.ctx.currentTime, 0.015);
+    }
   }
 
   noteOnUser(key: number, velocity: number): void {

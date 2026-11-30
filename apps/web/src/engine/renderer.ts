@@ -13,20 +13,26 @@ export interface StageRenderNote {
 export interface StageRenderFrameState {
   songTimeMs: number;
   viewSpanMs: number;
+  bpm: number;
+  beatsPerMeasure: number;
   notes: ReadonlyArray<StageRenderNote>;
   pressedKeys: ReadonlySet<number>;
+  activePlaybackKeys: ReadonlyMap<number, "L" | "R">;
   targetWaitKeys: ReadonlySet<number>;
   upcomingKeys: ReadonlySet<number>;
   showNoteNames: boolean;
   showFingerNumbers: boolean;
+  showKeyLabels: boolean;
   noteLang: NoteLang;
   rightHandColor: [number, number, number];
   leftHandColor: [number, number, number];
   perspective3D: boolean;
+  focusZoom: boolean;
   minVisibleMidi: number;
   maxVisibleMidi: number;
   judgementText: string;
   judgementAlpha: number;
+  stageDim?: number;
 }
 
 interface KeyRect {
@@ -38,29 +44,62 @@ interface KeyRect {
   y2: number;
 }
 
-const MAX_QUAD_INSTANCES = 4096;
-const INSTANCE_STRIDE_FLOATS = 12; // quad(4) + uv(4) + color(4)
+interface ImpactPillar {
+  active: boolean;
+  midi: number;
+  r: number;
+  g: number;
+  b: number;
+  life: number;
+  maxLife: number;
+}
+
+interface SparkParticle {
+  active: boolean;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  size: number;
+  r: number;
+  g: number;
+  b: number;
+  life: number;
+  maxLife: number;
+}
+
+const PERSPECTIVE_K = 2.65;
+const TOP_WIDTH_SCALE = 0.36;
+
+// mode 0 = Beveled Solid/Note, mode 1 = Textured Sprite, mode 2 = Vertical Glow/Key Shading, mode 3 = Radial Spark/Halo
+const MAX_QUAD_INSTANCES = 6144;
+const INSTANCE_STRIDE_FLOATS = 16; // iTop(4) + iBot(4) + iUv(4) + iColor(4)
 
 const QUAD_VS = `#version 300 es
 precision highp float;
 layout(location=0) in vec2 aCorner;
-layout(location=1) in vec4 iRect;   // x, y, w, h (pixels)
-layout(location=2) in vec4 iUv;     // u0, v0, u1, v1 (if u1<0 => solid color mode)
-layout(location=3) in vec4 iColor;  // rgba
+layout(location=1) in vec4 iTop;   // tlX, trX, topY, botY
+layout(location=2) in vec4 iBot;   // blX, brX, mode, param
+layout(location=3) in vec4 iUv;    // u0, v0, u1, v1
+layout(location=4) in vec4 iColor; // rgba
 
 uniform vec2 uResolution;
 out vec2 vLocal;
 out vec2 vUv;
 out vec4 vColor;
-out float vTextured;
+out float vMode;
+out float vParam;
 
 void main() {
-  vec2 px = iRect.xy + aCorner * iRect.zw;
+  float xTop = mix(iTop.x, iTop.y, aCorner.x);
+  float xBot = mix(iBot.x, iBot.y, aCorner.x);
+  vec2 px = vec2(mix(xTop, xBot, aCorner.y), mix(iTop.z, iTop.w, aCorner.y));
   vec2 ndc = (px / uResolution) * 2.0 - 1.0;
   ndc.y = -ndc.y;
   gl_Position = vec4(ndc, 0.0, 1.0);
   vLocal = aCorner;
-  vTextured = iUv.z >= 0.0 ? 1.0 : 0.0;
+  vMode = iBot.z;
+  vParam = iBot.w;
   vUv = mix(iUv.xy, iUv.zw, aCorner);
   vColor = iColor;
 }
@@ -71,20 +110,36 @@ precision mediump float;
 in vec2 vLocal;
 in vec2 vUv;
 in vec4 vColor;
-in float vTextured;
+in float vMode;
+in float vParam;
 uniform sampler2D uTex;
 out vec4 outColor;
 
 void main() {
-  if (vTextured > 0.5) {
+  if (vMode > 0.5 && vMode < 1.5) {
     vec4 t = texture(uTex, vUv);
     outColor = t * vColor;
+  } else if (vMode >= 1.5 && vMode < 2.5) {
+    // Vertical gradient / key shading / light beam
+    // param > 0 => light beam fade upward (strong at bottom vLocal.y=1, fade at top vLocal.y=0)
+    // param < 0 => top-down fade (strong at top vLocal.y=0, fade at bottom vLocal.y=1)
+    float edgeFade = 1.0 - smoothstep(0.0, 0.25, min(vLocal.x, 1.0 - vLocal.x));
+    float grad = vParam >= 0.0 ? pow(vLocal.y, max(0.5, vParam)) : pow(1.0 - vLocal.y, max(0.5, -vParam));
+    float centerBoost = vParam >= 0.5 ? (1.0 - edgeFade * 0.55) : 1.0;
+    outColor = vec4(vColor.rgb, vColor.a * grad * centerBoost);
+  } else if (vMode >= 2.5) {
+    // Soft radial glow / stardust sparkle / halo
+    vec2 d = (vLocal - vec2(0.5)) * 2.0;
+    float r = length(d);
+    float falloff = pow(clamp(1.0 - r, 0.0, 1.0), max(1.0, vParam));
+    outColor = vec4(vColor.rgb, vColor.a * falloff);
   } else {
-    // Subtle bevel highlight near bottom & side rim
+    // Mode 0: Crisp glass-neon panel or flat solid with subtle bevel & rounded corner softness
     float edgeX = min(vLocal.x, 1.0 - vLocal.x);
     float edgeY = min(vLocal.y, 1.0 - vLocal.y);
-    float rim = 1.0 - smoothstep(0.0, 0.08, min(edgeX, edgeY));
-    vec3 col = vColor.rgb + vec3(0.14 * rim);
+    float rim = 1.0 - smoothstep(0.0, 0.09, min(edgeX, edgeY));
+    float centerSheen = (1.0 - abs(vLocal.x - 0.5) * 2.0) * vParam;
+    vec3 col = vColor.rgb + vec3(0.16 * rim + 0.14 * centerSheen);
     outColor = vec4(col, vColor.a);
   }
 }
@@ -112,6 +167,12 @@ void main() {
 }
 `;
 
+const WHITE_KEY_PITCH_CLASSES = new Set([0, 2, 4, 5, 7, 9, 11]);
+const WHITE_KEYS_MIDI: number[] = [];
+for (let m = 21; m <= 108; m++) {
+  if (WHITE_KEY_PITCH_CLASSES.has(((m % 12) + 12) % 12)) WHITE_KEYS_MIDI.push(m);
+}
+
 export class TwilightWebGl2Renderer {
   private canvas: HTMLCanvasElement;
   private gl: WebGL2RenderingContext;
@@ -132,7 +193,21 @@ export class TwilightWebGl2Renderer {
   private instanceCount = 0;
   private hitLineY = 500;
   private keyRects: KeyRect[] = [];
+  private keyByMidi = new Map<number, KeyRect>();
   private contextLost = false;
+
+  // Live VFX ring buffers (fixed size, zero GC)
+  private pillars: ImpactPillar[] = Array.from({ length: 36 }, () => ({
+    active: false, midi: 0, r: 0.4, g: 0.7, b: 1, life: 0, maxLife: 0.55,
+  }));
+  private pillarCursor = 0;
+  private sparks: SparkParticle[] = Array.from({ length: 160 }, () => ({
+    active: false, x: 0, y: 0, vx: 0, vy: 0, size: 4, r: 1, g: 0.9, b: 0.5, life: 0, maxLife: 0.6,
+  }));
+  private sparkCursor = 0;
+  private lastStepTimeSec = performance.now() / 1000;
+  private impactFlash = new Float32Array(128);
+  private impactIsRight = new Uint8Array(128);
 
   onVirtualKeyDown: ((midi: number) => void) | null = null;
   onVirtualKeyUp: ((midi: number) => void) | null = null;
@@ -159,6 +234,50 @@ export class TwilightWebGl2Renderer {
     });
   }
 
+  triggerImpact(midi: number, hand: "L" | "R", rightCol: [number, number, number], leftCol: [number, number, number]): void {
+    if (midi < 0 || midi >= 128) return;
+    const isRight = hand === "R";
+    this.impactFlash[midi] = 0.95;
+    this.impactIsRight[midi] = isRight ? 1 : 0;
+
+    const [r, g, b] = isRight ? rightCol : leftCol;
+    const kr = this.keyByMidi.get(midi);
+    if (!kr) return;
+
+    this.pillars[this.pillarCursor] = {
+      active: true,
+      midi,
+      r,
+      g,
+      b,
+      life: 0.55,
+      maxLife: 0.55,
+    };
+    this.pillarCursor = (this.pillarCursor + 1) % this.pillars.length;
+
+    const cx = (kr.x1 + kr.x2) * 0.5;
+    const y = this.hitLineY - 2;
+    for (let i = 0; i < 6; i++) {
+      const angle = -Math.PI * 0.15 - Math.random() * Math.PI * 0.7;
+      const speed = 45 + Math.random() * 115;
+      const goldMix = i % 3 === 0 ? 0.55 : 0.15;
+      this.sparks[this.sparkCursor] = {
+        active: true,
+        x: cx + (Math.random() - 0.5) * Math.max(8, kr.x2 - kr.x1),
+        y,
+        vx: Math.cos(angle) * speed * 0.6,
+        vy: Math.sin(angle) * speed,
+        size: 5 + Math.random() * 7,
+        r: Math.min(1, r * (1 - goldMix) + 1.0 * goldMix),
+        g: Math.min(1, g * (1 - goldMix) + 0.92 * goldMix),
+        b: Math.min(1, b * (1 - goldMix) + 0.55 * goldMix),
+        life: 0.45 + Math.random() * 0.35,
+        maxLife: 0.8,
+      };
+      this.sparkCursor = (this.sparkCursor + 1) % this.sparks.length;
+    }
+  }
+
   private initResources(): void {
     const gl = this.gl;
     this.quadProg = this.createProgram(QUAD_VS, QUAD_FS);
@@ -169,14 +288,12 @@ export class TwilightWebGl2Renderer {
     gl.bindBuffer(gl.ARRAY_BUFFER, cornerBuf);
     gl.bufferData(gl.ARRAY_BUFFER, corners, gl.STATIC_DRAW);
 
-    // BG VAO
     this.bgVao = gl.createVertexArray();
     gl.bindVertexArray(this.bgVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, cornerBuf);
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
 
-    // Instanced Quad VAO
     this.quadVao = gl.createVertexArray();
     gl.bindVertexArray(this.quadVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, cornerBuf);
@@ -200,7 +317,10 @@ export class TwilightWebGl2Renderer {
     gl.vertexAttribPointer(3, 4, gl.FLOAT, false, strideBytes, 32);
     gl.vertexAttribDivisor(3, 1);
 
-    // 1x1 white placeholder texture
+    gl.enableVertexAttribArray(4);
+    gl.vertexAttribPointer(4, 4, gl.FLOAT, false, strideBytes, 48);
+    gl.vertexAttribDivisor(4, 1);
+
     this.whiteTex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this.whiteTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([14, 22, 52, 255]));
@@ -269,11 +389,15 @@ export class TwilightWebGl2Renderer {
     return prog;
   }
 
-  private pushQuad(
-    x: number,
-    y: number,
-    w: number,
-    h: number,
+  private pushTrap(
+    tlX: number,
+    trX: number,
+    blX: number,
+    brX: number,
+    topY: number,
+    botY: number,
+    mode: number,
+    param: number,
     u0: number,
     v0: number,
     u1: number,
@@ -286,19 +410,59 @@ export class TwilightWebGl2Renderer {
     if (this.instanceCount >= MAX_QUAD_INSTANCES) return;
     const idx = this.instanceCount * INSTANCE_STRIDE_FLOATS;
     const d = this.instanceData;
-    d[idx] = x;
-    d[idx + 1] = y;
-    d[idx + 2] = w;
-    d[idx + 3] = h;
-    d[idx + 4] = u0;
-    d[idx + 5] = v0;
-    d[idx + 6] = u1;
-    d[idx + 7] = v1;
-    d[idx + 8] = r;
-    d[idx + 9] = g;
-    d[idx + 10] = b;
-    d[idx + 11] = a;
+    d[idx] = tlX;
+    d[idx + 1] = trX;
+    d[idx + 2] = topY;
+    d[idx + 3] = botY;
+    d[idx + 4] = blX;
+    d[idx + 5] = brX;
+    d[idx + 6] = mode;
+    d[idx + 7] = param;
+    d[idx + 8] = u0;
+    d[idx + 9] = v0;
+    d[idx + 10] = u1;
+    d[idx + 11] = v1;
+    d[idx + 12] = r;
+    d[idx + 13] = g;
+    d[idx + 14] = b;
+    d[idx + 15] = a;
     this.instanceCount++;
+  }
+
+  private pushSolid(
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    r: number,
+    g: number,
+    b: number,
+    a: number,
+    sheen = 0,
+  ): void {
+    this.pushTrap(x, x + w, x, x + w, y, y + h, 0, sheen, 0, 0, -1, -1, r, g, b, a);
+  }
+
+  private pushGrad(
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    r: number,
+    g: number,
+    b: number,
+    a: number,
+    gradParam: number,
+  ): void {
+    this.pushTrap(x, x + w, x, x + w, y, y + h, 2, gradParam, 0, 0, -1, -1, r, g, b, a);
+  }
+
+  private pushGlow(cx: number, cy: number, radiusX: number, radiusY: number, r: number, g: number, b: number, a: number, power = 2.0): void {
+    this.pushTrap(cx - radiusX, cx + radiusX, cx - radiusX, cx + radiusX, cy - radiusY, cy + radiusY, 3, power, 0, 0, -1, -1, r, g, b, a);
+  }
+
+  private pushSprite(x: number, y: number, w: number, h: number, uv: SpriteUv, r: number, g: number, b: number, a: number): void {
+    this.pushTrap(x, x + w, x, x + w, y, y + h, 1, 0, uv.u0, uv.v0, uv.u1, uv.v1, r, g, b, a);
   }
 
   private flushBatch(tex: WebGLTexture | null, widthCss: number, heightCss: number): void {
@@ -315,8 +479,66 @@ export class TwilightWebGl2Renderer {
     this.instanceCount = 0;
   }
 
+  private stepVfx(dt: number): void {
+    for (let m = 0; m < 128; m++) {
+      if (this.impactFlash[m]! > 0) {
+        this.impactFlash[m] = Math.max(0, this.impactFlash[m]! - dt * 2.2);
+      }
+    }
+    for (const p of this.pillars) {
+      if (!p.active) continue;
+      p.life -= dt;
+      if (p.life <= 0) p.active = false;
+    }
+    for (const s of this.sparks) {
+      if (!s.active) continue;
+      s.life -= dt;
+      if (s.life <= 0) {
+        s.active = false;
+        continue;
+      }
+      s.x += s.vx * dt;
+      s.y += s.vy * dt;
+      s.vy += 40 * dt;
+    }
+  }
+
+  private computeWhiteWindow(widthCss: number, focusZoom: boolean, minMidi: number, maxMidi: number): [number, number] {
+    if (!focusZoom && widthCss >= 768) {
+      return [0, WHITE_KEYS_MIDI.length - 1];
+    }
+    const clampedMin = Math.max(21, Math.min(108, minMidi));
+    const clampedMax = Math.max(clampedMin, Math.min(108, maxMidi));
+    let startW = 0;
+    for (let w = WHITE_KEYS_MIDI.length - 1; w >= 0; w--) {
+      if (WHITE_KEYS_MIDI[w]! <= clampedMin) {
+        startW = w;
+        break;
+      }
+    }
+    let endW = WHITE_KEYS_MIDI.length - 1;
+    for (let w = 0; w < WHITE_KEYS_MIDI.length; w++) {
+      if (WHITE_KEYS_MIDI[w]! >= clampedMax) {
+        endW = w;
+        break;
+      }
+    }
+    const minKeys = widthCss < 768 ? 14 : 26;
+    if (endW - startW + 1 < minKeys) {
+      const center = Math.floor((startW + endW) / 2);
+      startW = Math.max(0, Math.min(WHITE_KEYS_MIDI.length - minKeys, center - Math.floor(minKeys / 2)));
+      endW = startW + minKeys - 1;
+    }
+    return [startW, endW];
+  }
+
   render(state: StageRenderFrameState): void {
     if (this.contextLost) return;
+    const nowSec = performance.now() / 1000;
+    const dt = Math.min(0.05, Math.max(0.001, nowSec - this.lastStepTimeSec));
+    this.lastStepTimeSec = nowSec;
+    this.stepVfx(dt);
+
     const dpr = window.devicePixelRatio || 1;
     const widthCss = Math.max(320, this.canvas.clientWidth);
     const heightCss = Math.max(240, this.canvas.clientHeight);
@@ -337,75 +559,163 @@ export class TwilightWebGl2Renderer {
     gl.useProgram(this.bgProg);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.bgTex ?? this.whiteTex);
-    gl.uniform1f(gl.getUniformLocation(this.bgProg!, "uDim"), 0.88);
+    gl.uniform1f(gl.getUniformLocation(this.bgProg!, "uDim"), state.stageDim ?? 0.90);
     gl.bindVertexArray(this.bgVao);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-    // 2. Compute keyboard layout (full 88 keys on desktop, Lesson Auto-Zoom on mobile/portrait <768px)
-    const keyboardH = Math.max(96, Math.min(185, heightCss * 0.24));
+    // 2. Desktop-parity keyboard layout (~24% height, Focus Zoom to Concert 4-octave view by default)
+    const keyboardH = Math.max(108, Math.min(200, heightCss * 0.24));
     this.hitLineY = heightCss - keyboardH;
-    const minMidi = widthCss < 768 ? Math.max(21, state.minVisibleMidi) : 21;
-    const maxMidi = widthCss < 768 ? Math.min(108, Math.max(minMidi + 18, state.maxVisibleMidi)) : 108;
+    const [startW, endW] = this.computeWhiteWindow(widthCss, state.focusZoom, state.minVisibleMidi, state.maxVisibleMidi);
+    const visibleWhiteCount = Math.max(1, endW - startW + 1);
+    const padX = widthCss * 0.006;
+    const usableW = widthCss - padX * 2;
+    const whiteW = usableW / visibleWhiteCount;
 
-    const whiteMidis: number[] = [];
-    for (let m = minMidi; m <= maxMidi; m++) {
-      if (!isBlackMidiKey(m)) whiteMidis.push(m);
-    }
-    const whiteW = widthCss / Math.max(1, whiteMidis.length);
-    const whiteXByMidi = new Map<number, number>();
     this.keyRects = [];
-
-    for (let i = 0; i < whiteMidis.length; i++) {
-      const m = whiteMidis[i]!;
-      const x = i * whiteW;
+    this.keyByMidi.clear();
+    const whiteXByMidi = new Map<number, number>();
+    for (let idx = 0; idx < visibleWhiteCount; idx++) {
+      const m = WHITE_KEYS_MIDI[startW + idx]!;
+      const x = padX + idx * whiteW;
       whiteXByMidi.set(m, x);
-      this.keyRects.push({ midi: m, isBlack: false, x1: x, x2: x + whiteW, y1: this.hitLineY, y2: heightCss });
+      const kr: KeyRect = { midi: m, isBlack: false, x1: x, x2: x + whiteW, y1: this.hitLineY, y2: heightCss };
+      this.keyRects.push(kr);
+      this.keyByMidi.set(m, kr);
     }
 
-    const blackW = whiteW * 0.62;
-    const blackH = keyboardH * 0.62;
-    for (let m = minMidi; m <= maxMidi; m++) {
-      if (!isBlackMidiKey(m)) continue;
-      const leftWhiteX = whiteXByMidi.get(m - 1);
-      if (leftWhiteX === undefined) continue;
-      const bx = leftWhiteX + whiteW - blackW * 0.5;
-      this.keyRects.push({
-        midi: m,
-        isBlack: true,
-        x1: bx,
-        x2: bx + blackW,
-        y1: this.hitLineY,
-        y2: this.hitLineY + blackH,
-      });
+    const blackW = whiteW * 0.56;
+    const blackH = keyboardH * 0.64;
+    for (let idx = 0; idx < visibleWhiteCount; idx++) {
+      const wm = WHITE_KEYS_MIDI[startW + idx]!;
+      const pc = ((wm % 12) + 12) % 12;
+      if (pc === 4 || pc === 11 || wm + 1 > 108) continue;
+      const wx = whiteXByMidi.get(wm);
+      if (wx === undefined) continue;
+      const bx = wx + whiteW - blackW * 0.5;
+      const bm = wm + 1;
+      const kr: KeyRect = { midi: bm, isBlack: true, x1: bx, x2: bx + blackW, y1: this.hitLineY, y2: this.hitLineY + blackH };
+      this.keyRects.push(kr);
+      this.keyByMidi.set(bm, kr);
     }
 
-    const mapX = (midi: number): [number, number] | null => {
-      const k = this.keyRects.find((r) => r.midi === midi);
-      return k ? [k.x1, k.x2] : null;
+    const centerX = widthCss * 0.5;
+    const topY = 0;
+    const hitY = this.hitLineY;
+    const heightSpan = Math.max(1, hitY - topY);
+
+    const projectPoint = (x2d: number, y2d: number): [number, number, number] => {
+      if (!state.perspective3D) return [x2d, Math.max(topY, Math.min(hitY, y2d)), 1];
+      const u = Math.max(0, Math.min(1, (y2d - topY) / heightSpan));
+      const p = u / (PERSPECTIVE_K - (PERSPECTIVE_K - 1) * u);
+      const py = topY + heightSpan * p;
+      const scaleX = TOP_WIDTH_SCALE + (1.0 - TOP_WIDTH_SCALE) * p;
+      const px = centerX + (x2d - centerX) * scaleX;
+      return [px, py, scaleX];
     };
 
-    const projectX = (x: number, y: number): number => {
-      if (!state.perspective3D) return x;
-      const t = Math.max(0, Math.min(1, y / this.hitLineY));
-      const scale = 0.58 + 0.42 * t;
-      const cx = widthCss * 0.5;
-      return cx + (x - cx) * scale;
-    };
-
-    // 3. Draw vertical guide lanes & hit-line bar (solid batch)
     this.instanceCount = 0;
-    for (let m = 24; m <= 108; m += 12) {
-      const xr = mapX(m);
-      if (!xr) continue;
-      const gxBot = xr[0];
-      const gxTop = projectX(gxBot, 0);
-      this.pushQuad((gxTop + gxBot) * 0.5, 0, 1.2, this.hitLineY, 0, 0, -1, -1, 0.45, 0.72, 1.0, 0.16);
+
+    // 3. 3D Perspective Highway Surface & Depth Guides
+    const originX = padX;
+    const rightX = padX + usableW;
+    if (state.perspective3D) {
+      const bands = 16;
+      for (let b = 0; b < bands; b++) {
+        const yA = (b / bands) * hitY;
+        const yB = ((b + 1) / bands) * hitY;
+        const [lxA, pyA] = projectPoint(originX, yA);
+        const [rxA] = projectPoint(rightX, yA);
+        const [lxB, pyB] = projectPoint(originX, yB);
+        const [rxB] = projectPoint(rightX, yB);
+        const alpha = 0.20 + 0.34 * ((b + 0.5) / bands);
+        this.pushTrap(lxA, rxA, lxB, rxB, pyA, pyB, 0, 0, 0, 0, -1, -1, 0.025, 0.04, 0.145, alpha);
+        if (b >= bands / 2) {
+          const sheenFrac = ((b + 0.5) / bands - 0.5) * 2;
+          const insA = (rxA - lxA) * 0.25;
+          const insB = (rxB - lxB) * 0.25;
+          this.pushTrap(
+            lxA + insA, rxA - insA, lxB + insB, rxB - insB,
+            pyA, pyB, 0, 0, 0, 0, -1, -1, 0.28, 0.44, 0.92, 0.13 * sheenFrac,
+          );
+        }
+      }
+
+      // Outer glowing highway boundary rails
+      const [tlX, pyTop] = projectPoint(originX, 46);
+      const [trX] = projectPoint(rightX, 46);
+      this.pushTrap(tlX - 3, tlX + 2, originX - 4, originX + 3, pyTop, hitY, 2, 1.3, 0, 0, -1, -1, 0.48, 0.68, 1.0, 0.45);
+      this.pushTrap(trX - 2, trX + 3, rightX - 3, rightX + 4, pyTop, hitY, 2, 1.3, 0, 0, -1, -1, 0.62, 0.52, 1.0, 0.45);
+    } else {
+      this.pushSolid(originX, 0, usableW, hitY, 0.04, 0.06, 0.16, 0.42);
     }
 
-    // Hit line glow strip
-    this.pushQuad(0, this.hitLineY - 2, widthCss, 3, 0, 0, -1, -1, 0.28, 0.78, 0.98, 0.85);
+    // Converging C & F lane guides
+    for (let idx = 0; idx < visibleWhiteCount; idx++) {
+      const m = WHITE_KEYS_MIDI[startW + idx]!;
+      const pc = ((m % 12) + 12) % 12;
+      if (pc !== 0 && pc !== 5) continue;
+      const gxBot = padX + idx * whiteW;
+      const [gxTop, pyTop] = projectPoint(gxBot, 48);
+      const w = pc === 0 ? 1.5 : 0.9;
+      const a = pc === 0 ? 0.24 : 0.10;
+      this.pushTrap(gxTop - w * 0.4, gxTop + w * 0.4, gxBot - w * 0.6, gxBot + w * 0.6, pyTop, hitY, 2, 1.4, 0, 0, -1, -1, 0.68, 0.82, 1.0, a);
+    }
 
-    // 4. Falling notes + collect queued dual-tier sprite labels
+    // Horizontal measure barlines
+    const span = Math.max(800, state.viewSpanMs);
+    const songT = state.songTimeMs;
+    if (state.bpm > 0) {
+      const barMs = (60_000 / Math.max(30, state.bpm)) * Math.max(2, state.beatsPerMeasure || 4);
+      const firstBar = Math.max(1, Math.floor(songT / barMs));
+      const lastBar = Math.ceil((songT + span) / barMs);
+      for (let b = firstBar; b <= lastBar; b++) {
+        const y2D = hitY - ((b * barMs - songT) / span) * hitY;
+        if (y2D < 52 || y2D >= hitY - 4) continue;
+        const [bx1, by] = projectPoint(originX, y2D);
+        const [bx2] = projectPoint(rightX, y2D);
+        const u = Math.max(0, Math.min(1, by / hitY));
+        this.pushSolid(bx1, by, Math.max(1, bx2 - bx1), 1.1, 0.68, 0.80, 0.98, 0.08 + 0.18 * u);
+      }
+    }
+
+    // Active Key Impact Light Beams rising from the hit line
+    const beamH = Math.min(260, hitY * 0.46);
+    for (const kr of this.keyRects) {
+      const activeHand = state.activePlaybackKeys.get(kr.midi);
+      const isPressed = state.pressedKeys.has(kr.midi) || Boolean(activeHand);
+      const flash = this.impactFlash[kr.midi] ?? 0;
+      if (!isPressed && flash <= 0.05) continue;
+      const strength = Math.max(isPressed ? 0.68 : 0, flash);
+      const isRight = activeHand ? activeHand === "R" : (this.impactFlash[kr.midi]! > 0.05 ? this.impactIsRight[kr.midi] === 1 : kr.midi >= 60);
+      const [hr, hg, hb] = isRight ? state.rightHandColor : state.leftHandColor;
+      const bw = Math.max(8, (kr.x2 - kr.x1) * 1.45);
+      const bx = (kr.x1 + kr.x2) * 0.5 - bw * 0.5;
+      const [tlx] = projectPoint(bx + bw * 0.14, hitY - beamH);
+      const [trx] = projectPoint(bx + bw * 0.86, hitY - beamH);
+      this.pushTrap(tlx, trx, bx, bx + bw, hitY - beamH, hitY, 2, 1.8, 0, 0, -1, -1, hr, hg, hb, 0.26 * strength);
+      this.pushGlow((kr.x1 + kr.x2) * 0.5, hitY - 4, bw * 0.9, 26, hr, hg, hb, 0.48 * strength, 2.2);
+    }
+
+    // Hit line glow strip + outer soft bloom
+    this.pushSolid(0, hitY - 4, widthCss, 8, 0.22, 0.68, 1.0, 0.20);
+    this.pushSolid(0, hitY - 2, widthCss, 3, 0.36, 0.84, 1.0, 0.92);
+
+    // Horizon C octave markers along top fade band
+    const topCBadges: Array<{ x: number; uv: SpriteUv }> = [];
+    if (this.atlases && visibleWhiteCount <= 36) {
+      for (let idx = 0; idx < visibleWhiteCount; idx++) {
+        const m = WHITE_KEYS_MIDI[startW + idx]!;
+        if (m % 12 !== 0) continue;
+        const label = formatMidiNoteName(m, false, state.noteLang, true);
+        const uv = this.atlases.noteUvs[label];
+        if (!uv) continue;
+        const [px] = projectPoint(padX + idx * whiteW + whiteW * 0.5, 48);
+        topCBadges.push({ x: px, uv });
+      }
+    }
+
+    // 4. 3D Perspective Glass-Neon Falling Notes + Dual-Tier Pills
     interface QueuedBadge {
       cx: number;
       cy: number;
@@ -413,241 +723,286 @@ export class TwilightWebGl2Renderer {
       h: number;
       noteUv?: SpriteUv;
       fingerUv?: SpriteUv;
-      isRight: boolean;
     }
     const badges: QueuedBadge[] = [];
-    const span = Math.max(800, state.viewSpanMs);
-    const songT = state.songTimeMs;
 
     for (const n of state.notes) {
-      if (n.endMs < songT - 200 || n.startMs > songT + span) continue;
-      const xr = mapX(n.midi);
-      if (!xr) continue;
+      if (n.endMs < songT - 120 || n.startMs > songT + span) continue;
+      const kr = this.keyByMidi.get(n.midi);
+      if (!kr) continue;
 
-      const yBottom = this.hitLineY - ((n.startMs - songT) / span) * this.hitLineY;
-      const yTop = this.hitLineY - ((n.endMs - songT) / span) * this.hitLineY;
-      const clippedTop = Math.max(0, yTop);
-      const clippedBot = Math.min(this.hitLineY, yBottom);
-      const h = clippedBot - clippedTop;
-      if (h < 2) continue;
+      const rawBot = hitY - ((n.startMs - songT) / span) * hitY;
+      const rawTop = hitY - ((n.endMs - songT) / span) * hitY;
+      const clampedTop = Math.max(0, rawTop);
+      const clampedBot = Math.min(hitY, rawBot);
+      if (clampedBot - clampedTop < 2) continue;
 
-      const midY = (clippedTop + clippedBot) * 0.5;
-      const x1 = projectX(xr[0] + 1, midY);
-      const x2 = projectX(xr[1] - 1, midY);
-      const w = Math.max(5, x2 - x1);
+      const xInset = kr.isBlack ? 0.5 : 1.2;
+      const x1 = kr.x1 + xInset;
+      const x2 = kr.x2 - xInset;
+      const [tlX, projTopY] = projectPoint(x1, clampedTop);
+      const [trX] = projectPoint(x2, clampedTop);
+      const [blX, projBotY, botScale] = projectPoint(x1, clampedBot);
+      const [brX] = projectPoint(x2, clampedBot);
 
-      const isActiveHit = n.startMs <= songT && n.endMs >= songT;
+      const finalTopY = projBotY - projTopY < 6 * botScale ? Math.max(0, projBotY - 6 * botScale) : projTopY;
+      const horizonAlpha = Math.max(0, Math.min(1, (projBotY - 34) / 62));
+      if (horizonAlpha <= 0.02) continue;
+
+      const activeHit = n.startMs <= songT && n.endMs >= songT;
       const [cr, cg, cb] = n.hand === "R" ? state.rightHandColor : state.leftHandColor;
-      const boost = isActiveHit ? 0.22 : 0;
+      const boost = activeHit ? 0.18 : 0;
+      const nr = Math.min(1, cr + boost);
+      const ng = Math.min(1, cg + boost);
+      const nb = Math.min(1, cb + boost);
 
-      // Note outer bar + bright bottom hit edge
-      this.pushQuad(
-        x1,
-        clippedTop,
-        w,
-        h,
-        0,
-        0,
-        -1,
-        -1,
-        Math.min(1, cr + boost),
-        Math.min(1, cg + boost),
-        Math.min(1, cb + boost),
-        isActiveHit ? 0.96 : 0.88,
+      // Soft outer neon halo trapezoid
+      const haloPad = 4.2 * botScale;
+      this.pushTrap(
+        tlX - haloPad * 0.5, trX + haloPad * 0.5, blX - haloPad, brX + haloPad,
+        Math.max(0, finalTopY - 2), Math.min(hitY, projBotY + 2),
+        0, 0, 0, 0, -1, -1, nr, ng, nb, 0.22 * horizonAlpha,
       );
-      this.pushQuad(x1 + 1, Math.max(clippedTop, clippedBot - 3), Math.max(2, w - 2), 3, 0, 0, -1, -1, 1, 1, 1, 0.8);
 
-      // Prepare Dual-Tier Label inside frosted pill
-      if (h >= 12 && w >= 10 && this.atlases) {
-        const showOctave = w >= 20 && !isBlackMidiKey(n.midi);
+      // Glass-neon main note body + inner specular sheen
+      this.pushTrap(
+        tlX, trX, blX, brX, finalTopY, projBotY,
+        0, 0.35, 0, 0, -1, -1, nr, ng, nb, (activeHit ? 0.94 : 0.84) * horizonAlpha,
+      );
+
+      // Luminous bright white leading hit-cap at bottom edge
+      const capH = Math.min(projBotY - finalTopY, Math.max(4, 10 * botScale));
+      const capTop = projBotY - capH;
+      const tCap = (capTop - finalTopY) / Math.max(1, projBotY - finalTopY);
+      const cLx = tlX + (blX - tlX) * tCap;
+      const cRx = trX + (brX - trX) * tCap;
+      this.pushTrap(cLx + 1, cRx - 1, blX + 1, brX - 1, capTop, projBotY, 0, 0, 0, 0, -1, -1, 1, 1, 1, 0.86 * horizonAlpha);
+
+      // Prepare Dual-Tier Badge inside frosted pill strictly above the luminous hit cap
+      const availH = Math.max(0, capTop - finalTopY - 2);
+      const midY = (finalTopY + capTop) * 0.5;
+      const midT = (midY - finalTopY) / Math.max(1, projBotY - finalTopY);
+      const mLx = tlX + (blX - tlX) * midT;
+      const mRx = trX + (brX - trX) * midT;
+      const midW = mRx - mLx;
+
+      if (availH >= 13 && midW >= 12 && this.atlases) {
+        const showOctave = midW >= 24 && !kr.isBlack;
         const noteText = formatMidiNoteName(n.midi, n.usesFlats, state.noteLang, showOctave);
         const fingerText = n.finger >= 1 && n.finger <= 5 ? String(n.finger) : "";
         const noteUv = state.showNoteNames ? this.atlases.noteUvs[noteText] : undefined;
         const fingerUv = state.showFingerNumbers && fingerText ? this.atlases.fingerUvs[fingerText] : undefined;
 
         if (noteUv || fingerUv) {
-          const pillW = Math.min(w - 2, Math.max(noteUv?.w ?? 0, fingerUv?.w ?? 0) + 6);
-          const stacked = Boolean(noteUv && fingerUv && h >= 28 && w >= 14);
-          const pillH = Math.min(h - 2, stacked ? (noteUv!.h + fingerUv!.h + 2) : (Math.max(noteUv?.h ?? 0, fingerUv?.h ?? 0) + 4));
-          this.pushQuad(
-            x1 + w * 0.5 - pillW * 0.5,
-            midY - pillH * 0.5,
-            pillW,
-            pillH,
-            0,
-            0,
-            -1,
-            -1,
-            0.03,
-            0.05,
-            0.16,
-            0.85,
+          const canStack = Boolean(noteUv && fingerUv && availH >= 28 && midW >= 16);
+          const pillW = Math.min(midW - 4, Math.max(noteUv?.w ?? 0, fingerUv?.w ?? 0) + 8);
+          const pillH = Math.min(
+            availH - 2,
+            canStack ? Math.min(availH - 2, (noteUv!.h * 0.82) + (fingerUv!.h * 0.82) + 4) : (Math.max(noteUv?.h ?? 0, fingerUv?.h ?? 0) * 0.86 + 4),
           );
-          badges.push({
-            cx: x1 + w * 0.5,
-            cy: midY,
-            w,
-            h,
-            noteUv,
-            fingerUv,
-            isRight: n.hand === "R",
-          });
+          const pillX = (mLx + mRx) * 0.5 - pillW * 0.5;
+          const pillY = midY - pillH * 0.5;
+          // Luminous border & dark translucent indigo glass pill
+          this.pushSolid(pillX - 1, pillY - 1, pillW + 2, pillH + 2, 0.65, 0.78, 1.0, 0.45 * horizonAlpha);
+          this.pushSolid(pillX, pillY, pillW, pillH, 0.03, 0.05, 0.16, 0.88 * horizonAlpha);
+          badges.push({ cx: (mLx + mRx) * 0.5, cy: midY, w: pillW, h: pillH, noteUv, fingerUv });
         }
       }
     }
 
-    // 5. Render Piano Keyboard (White keys first, then Black keys)
+    // Smooth atmospheric mist fade at the top horizon edge
+    this.pushGrad(0, 0, widthCss, 54, 0.02, 0.03, 0.095, 0.76, -1.2);
+
+    // Sparkle/Stardust radial particles rising from hit keys
+    for (const s of this.sparks) {
+      if (!s.active) continue;
+      const alpha = Math.max(0, Math.min(1, s.life / s.maxLife));
+      this.pushGlow(s.x, s.y, s.size, s.size, s.r, s.g, s.b, 0.92 * alpha, 2.4);
+    }
+
+    // Judgement golden orbital halo behind Perfect/Great/Good text
+    if (state.judgementAlpha > 0.02 && state.judgementText) {
+      this.pushGlow(centerX, hitY - 56, 78, 34, 0.99, 0.84, 0.25, 0.40 * state.judgementAlpha, 2.2);
+    }
+
+    // 5. Sculpted 3D Piano Keyboard (White keys first, then shadow band, then Black keys)
+    const pulse = 0.72 + 0.28 * (0.5 + 0.5 * Math.sin(nowSec * 7.5));
     for (const kr of this.keyRects) {
       if (kr.isBlack) continue;
-      const pressed = state.pressedKeys.has(kr.midi);
+      const activeHand = state.activePlaybackKeys.get(kr.midi);
+      const userPressed = state.pressedKeys.has(kr.midi);
+      const flash = this.impactFlash[kr.midi] ?? 0;
+      const depressed = userPressed || Boolean(activeHand) || flash >= 0.45;
       const waitTarget = state.targetWaitKeys.has(kr.midi);
       const upcoming = state.upcomingKeys.has(kr.midi);
       const w = kr.x2 - kr.x1;
       const h = kr.y2 - kr.y1;
+      const dip = depressed ? 2.5 : 0;
 
-      // Key gap background & white face
-      this.pushQuad(kr.x1, kr.y1, Math.max(2, w - 1), h, 0, 0, -1, -1, pressed ? 0.55 : 0.96, pressed ? 0.78 : 0.97, pressed ? 0.98 : 0.99, 1);
+      if (depressed) {
+        this.pushSolid(kr.x1, kr.y1, w, 5, 0.02, 0.03, 0.08, 0.65);
+      }
 
-      if (waitTarget && !pressed) {
-        this.pushQuad(kr.x1 + 1, kr.y1 + 1, Math.max(2, w - 3), h - 2, 0, 0, -1, -1, 0.99, 0.85, 0.25, 0.35);
-      } else if (upcoming && !pressed) {
-        this.pushQuad(kr.x1 + 1, kr.y1 + 1, Math.max(2, w - 3), h - 2, 0, 0, -1, -1, 0.22, 0.74, 0.97, 0.2);
-        this.pushQuad(kr.x1 + w * 0.5 - 2.5, kr.y1 + 4, 5, 5, 0, 0, -1, -1, 0.38, 0.88, 1.0, 0.95);
+      // Ivory key face + subtle vertical depth shading
+      this.pushSolid(kr.x1, kr.y1 + dip, Math.max(2, w - 1), h - dip, depressed ? 0.74 : 0.97, depressed ? 0.80 : 0.98, depressed ? 0.92 : 1.0, 1);
+      if (!depressed) {
+        this.pushGrad(kr.x1, kr.y1, Math.max(2, w - 1), h * 0.42, 0.12, 0.14, 0.26, 0.13, -1.2);
+        this.pushGrad(kr.x1, kr.y2 - h * 0.14, Math.max(2, w - 1), h * 0.14, 0.08, 0.10, 0.22, 0.10, 1.2);
+      }
+
+      // Stage spotlight neon reflection + white hit rim when struck
+      if (depressed || flash > 0.04) {
+        const strength = Math.max(depressed ? 0.78 : 0, flash);
+        const isRight = activeHand ? activeHand === "R" : (this.impactFlash[kr.midi]! > 0.05 ? this.impactIsRight[kr.midi] === 1 : kr.midi >= 60);
+        const [hr, hg, hb] = isRight ? state.rightHandColor : state.leftHandColor;
+        this.pushGrad(kr.x1, kr.y1 + dip, Math.max(2, w - 1), h * 0.70, hr, hg, hb, 0.78 * strength, -1.4);
+        this.pushSolid(kr.x1, kr.y1 + dip, Math.max(2, w - 1), 4.5, 1, 1, 1, 0.92 * strength);
+      } else if (waitTarget) {
+        this.pushSolid(kr.x1 + 1, kr.y1 + 1, Math.max(2, w - 3), h - 2, 0.22, 0.74, 0.97, 0.30 * pulse);
+        this.pushSolid(kr.x1 + 2, kr.y1 + 2, Math.max(2, w - 5), 7, 0.08, 0.68, 0.95, 0.95);
+        this.pushGlow(kr.x1 + w * 0.5, kr.y2 - 36, 7, 7, 0.08, 0.78, 1.0, 0.95 * pulse, 1.4);
+      } else if (upcoming) {
+        this.pushSolid(kr.x1 + 1, kr.y1 + 1, Math.max(2, w - 3), h - 2, 0.22, 0.74, 0.97, 0.15);
+        this.pushGlow(kr.x1 + w * 0.5, kr.y1 + 6, 4.5, 4.5, 0.45, 0.90, 1.0, 0.95, 1.4);
+      }
+
+      // Crisp 1px separator
+      this.pushSolid(kr.x2 - 1, kr.y1, 1, h, 0.52, 0.58, 0.70, 0.52);
+
+      // Middle C4 sky-blue rounded pill badge
+      if (kr.midi === 60 && state.showKeyLabels && w >= 12) {
+        const pillW = Math.max(12, w - 5);
+        const pillH = 20;
+        const px = kr.x1 + (w - pillW) * 0.5;
+        const py = kr.y2 - pillH - 4;
+        this.pushSolid(px, py, pillW, pillH, 0.055, 0.647, 0.914, 0.96, 0.2);
       }
     }
 
+    // Soft shadow lip under hit line
+    this.pushGrad(originX, hitY, usableW, 8, 0.02, 0.03, 0.08, 0.30, -1.3);
+
+    // Sculpted 3D Black keys
     for (const kr of this.keyRects) {
       if (!kr.isBlack) continue;
-      const pressed = state.pressedKeys.has(kr.midi);
+      const activeHand = state.activePlaybackKeys.get(kr.midi);
+      const userPressed = state.pressedKeys.has(kr.midi);
+      const flash = this.impactFlash[kr.midi] ?? 0;
+      const depressed = userPressed || Boolean(activeHand) || flash >= 0.45;
       const waitTarget = state.targetWaitKeys.has(kr.midi);
       const upcoming = state.upcomingKeys.has(kr.midi);
       const w = kr.x2 - kr.x1;
       const h = kr.y2 - kr.y1;
-      this.pushQuad(
-        kr.x1,
-        kr.y1,
-        w,
-        h,
-        0,
-        0,
-        -1,
-        -1,
-        pressed ? 0.25 : 0.08,
-        pressed ? 0.52 : 0.11,
-        pressed ? 0.82 : 0.18,
-        1,
-      );
-      if ((waitTarget || upcoming) && !pressed) {
-        this.pushQuad(
-          kr.x1 + 1,
-          kr.y1 + 1,
-          Math.max(2, w - 2),
-          h - 2,
-          0,
-          0,
-          -1,
-          -1,
-          waitTarget ? 0.99 : 0.22,
-          waitTarget ? 0.82 : 0.74,
-          waitTarget ? 0.25 : 0.97,
-          0.32,
-        );
+      const dip = depressed ? 2.0 : 0;
+
+      // Dark drop shadow under sculpted black key
+      this.pushSolid(kr.x1 + 1, kr.y1 + 3, w, h, 0.01, 0.02, 0.06, 0.55);
+      // Slate rim + glossy dark interior
+      this.pushSolid(kr.x1, kr.y1 + dip, w, h, 0.20, 0.25, 0.35, 1);
+      this.pushSolid(kr.x1 + 1.5, kr.y1 + dip + 1, Math.max(2, w - 3), h - 3, 0.065, 0.085, 0.145, 1, 0.25);
+      if (!depressed) {
+        this.pushSolid(kr.x1 + 2, kr.y1 + 2, Math.max(2, w - 4), 2, 0.35, 0.44, 0.58, 0.55);
+      }
+
+      if (depressed || flash > 0.04) {
+        const strength = Math.max(depressed ? 0.82 : 0, flash);
+        const isRight = activeHand ? activeHand === "R" : (this.impactFlash[kr.midi]! > 0.05 ? this.impactIsRight[kr.midi] === 1 : kr.midi >= 60);
+        const [hr, hg, hb] = isRight ? state.rightHandColor : state.leftHandColor;
+        this.pushGrad(kr.x1 + 1, kr.y1 + dip, Math.max(2, w - 2), h * 0.78, hr, hg, hb, 0.85 * strength, -1.3);
+        this.pushSolid(kr.x1 + 1, kr.y1 + dip, Math.max(2, w - 2), 4, 1, 1, 1, 0.92 * strength);
+      } else if (waitTarget) {
+        this.pushSolid(kr.x1 + 1, kr.y1 + 1, Math.max(2, w - 2), h - 2, 0.22, 0.85, 0.78, 0.38 * pulse);
+        this.pushSolid(kr.x1 + 2, kr.y1 + 2, Math.max(2, w - 4), 8, 0.22, 0.78, 0.97, 0.95);
+      } else if (upcoming) {
+        this.pushSolid(kr.x1 + 1, kr.y1 + 1, Math.max(2, w - 2), h - 2, 0.22, 0.74, 0.97, 0.24);
       }
     }
 
     this.flushBatch(this.whiteTex, widthCss, heightCss);
 
-    // 6. Batch 2: Atlas A (Crisp White Note Names on Falling Bars + Piano C-octave key labels)
+    // 6. Batch 2: Atlas A (Note Names on Falling Pills + Horizon C markers + Keyboard Labels)
     if (this.atlases) {
       for (const b of badges) {
         if (!b.noteUv) continue;
-        const canStack = Boolean(b.fingerUv && b.h >= 28 && b.w >= 14);
-        const canPair = Boolean(!canStack && b.fingerUv && b.h >= 14 && b.w >= 26);
-        const scale = Math.min(1, (b.w - 3) / b.noteUv.w, (canStack ? (b.h - 4) * 0.5 : b.h - 3) / b.noteUv.h);
+        const canStack = Boolean(b.fingerUv && b.h >= 24 && b.w >= 14);
+        const canPair = Boolean(!canStack && b.fingerUv && b.h >= 13 && b.w >= 26);
+        const scale = Math.min(0.95, (b.w - 3) / b.noteUv.w, (canStack ? (b.h - 4) * 0.5 : b.h - 3) / b.noteUv.h);
         const sw = b.noteUv.w * scale;
         const sh = b.noteUv.h * scale;
-        const dx = canPair ? b.cx - sw * 0.5 - 4 : b.cx - sw * 0.5;
-        const dy = canStack ? b.cy - sh - 0.5 : b.cy - sh * 0.5;
-        this.pushQuad(dx, dy, sw, sh, b.noteUv.u0, b.noteUv.v0, b.noteUv.u1, b.noteUv.v1, 1, 1, 1, 1);
+        const dx = canPair ? b.cx - sw * 0.5 - 5 : b.cx - sw * 0.5;
+        const dy = canStack ? b.cy - sh : b.cy - sh * 0.5;
+        this.pushSprite(dx, dy, sw, sh, b.noteUv, 1, 1, 1, 1);
       }
 
-      // Key labels on keyboard white keys
-      for (const kr of this.keyRects) {
-        if (kr.isBlack) continue;
-        const w = kr.x2 - kr.x1;
-        if (w < 13) continue;
-        const label = formatMidiNoteName(kr.midi, false, state.noteLang, kr.midi % 12 === 0);
-        const uv = this.atlases.noteUvs[label];
-        if (!uv) continue;
-        const s = Math.min(0.78, (w - 3) / uv.w);
-        const sw = uv.w * s;
-        const sh = uv.h * s;
-        const isC = kr.midi % 12 === 0;
-        this.pushQuad(
-          (kr.x1 + kr.x2 - sw) * 0.5,
-          kr.y2 - sh - 5,
-          sw,
-          sh,
-          uv.u0,
-          uv.v0,
-          uv.u1,
-          uv.v1,
-          isC ? 0.06 : 0.25,
-          isC ? 0.28 : 0.32,
-          isC ? 0.55 : 0.42,
-          0.92,
-        );
+      // Subtle horizon C3/C4/C5 reference markers
+      for (const hc of topCBadges) {
+        const sw = hc.uv.w * 0.68;
+        const sh = hc.uv.h * 0.68;
+        this.pushSprite(hc.x - sw * 0.5, 42, sw, sh, hc.uv, 0.76, 0.86, 1.0, 0.45);
+      }
+
+      // White & black piano key labels
+      if (state.showKeyLabels) {
+        for (const kr of this.keyRects) {
+          if (kr.isBlack) {
+            const w = kr.x2 - kr.x1;
+            if (w < 13) continue;
+            const label = formatMidiNoteName(kr.midi, false, state.noteLang, false);
+            const uv = this.atlases.noteUvs[label];
+            if (!uv) continue;
+            const s = Math.min(0.56, (w - 3) / uv.w);
+            const sw = uv.w * s;
+            const sh = uv.h * s;
+            this.pushSprite((kr.x1 + kr.x2 - sw) * 0.5, kr.y2 - sh - 5, sw, sh, uv, 0.72, 0.78, 0.90, 0.78);
+            continue;
+          }
+
+          const w = kr.x2 - kr.x1;
+          if (w < 12) continue;
+          const isC = kr.midi % 12 === 0;
+          const label = formatMidiNoteName(kr.midi, false, state.noteLang, isC);
+          const uv = this.atlases.noteUvs[label];
+          if (!uv) continue;
+          const s = Math.min(isC ? 0.78 : 0.68, (w - 4) / uv.w);
+          const sw = uv.w * s;
+          const sh = uv.h * s;
+          const isC4 = kr.midi === 60;
+          this.pushSprite(
+            (kr.x1 + kr.x2 - sw) * 0.5,
+            kr.y2 - sh - (isC4 ? 5 : 4),
+            sw,
+            sh,
+            uv,
+            isC4 ? 1.0 : (isC ? 0.06 : 0.35),
+            isC4 ? 1.0 : (isC ? 0.14 : 0.42),
+            isC4 ? 1.0 : (isC ? 0.32 : 0.54),
+            0.95,
+          );
+        }
       }
       this.flushBatch(this.noteTex, widthCss, heightCss);
 
-      // 7. Batch 3: Atlas B (Warm Gold #FDE047 Finger Numbers & Judgement badge)
+      // 7. Batch 3: Atlas B (Warm Gold #FDE047 Finger Digits + Judgement sprite)
       for (const b of badges) {
         if (!b.fingerUv) continue;
-        const canStack = Boolean(b.noteUv && b.h >= 28 && b.w >= 14);
-        const canPair = Boolean(!canStack && b.noteUv && b.h >= 14 && b.w >= 26);
-        if (b.noteUv && !canStack && !canPair) continue; // prioritize Note Name on tiny notes
-        const scale = Math.min(1, (b.w - 3) / b.fingerUv.w, (canStack ? (b.h - 4) * 0.48 : b.h - 3) / b.fingerUv.h);
+        const canStack = Boolean(b.noteUv && b.h >= 24 && b.w >= 14);
+        const canPair = Boolean(!canStack && b.noteUv && b.h >= 13 && b.w >= 26);
+        if (b.noteUv && !canStack && !canPair) continue;
+        const scale = Math.min(0.95, (b.w - 3) / b.fingerUv.w, (canStack ? (b.h - 4) * 0.48 : b.h - 3) / b.fingerUv.h);
         const sw = b.fingerUv.w * scale;
         const sh = b.fingerUv.h * scale;
-        const dx = canPair ? b.cx + 5 : b.cx - sw * 0.5;
-        const dy = canStack ? b.cy + 0.5 : b.cy - sh * 0.5;
-        // Warm Gold when paired with note name, crisp white when finger-only
+        const dx = canPair ? b.cx + 6 : b.cx - sw * 0.5;
+        const dy = canStack ? b.cy + 1 : b.cy - sh * 0.5;
         const isPaired = Boolean(b.noteUv);
-        this.pushQuad(
-          dx,
-          dy,
-          sw,
-          sh,
-          b.fingerUv.u0,
-          b.fingerUv.v0,
-          b.fingerUv.u1,
-          b.fingerUv.v1,
-          1,
-          isPaired ? 0.878 : 1,
-          isPaired ? 0.278 : 1,
-          1,
-        );
+        this.pushSprite(dx, dy, sw, sh, b.fingerUv, 1, isPaired ? 0.878 : 1, isPaired ? 0.278 : 1, 1);
       }
 
       if (state.judgementAlpha > 0.02 && state.judgementText) {
         const jUv = this.atlases.fingerUvs[state.judgementText];
         if (jUv) {
-          const sw = jUv.w * 1.5;
-          const sh = jUv.h * 1.5;
-          this.pushQuad(
-            widthCss * 0.5 - sw * 0.5,
-            this.hitLineY - 62,
-            sw,
-            sh,
-            jUv.u0,
-            jUv.v0,
-            jUv.u1,
-            jUv.v1,
-            0.99,
-            0.88,
-            0.3,
-            state.judgementAlpha,
-          );
+          const sw = jUv.w * 1.45;
+          const sh = jUv.h * 1.45;
+          this.pushSprite(centerX - sw * 0.5, hitY - 68, sw, sh, jUv, 0.99, 0.89, 0.32, state.judgementAlpha);
         }
       }
 

@@ -15,13 +15,27 @@ export interface DualAtlasBundle {
   readonly bucketScale: number;
 }
 
-const NOTE_LABELS = [
-  "C", "C#", "Db", "D", "D#", "Eb", "E", "F", "F#", "Gb", "G", "G#", "Ab", "A", "A#", "Bb", "B",
-  "C0", "C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8",
-  "Đô", "Đô#", "Rêb", "Rê", "Rê#", "Mib", "Mi", "Pha", "Pha#", "Sonb", "Son", "Son#", "Lab", "La", "La#", "Sib", "Si",
-  "Đô1", "Đô2", "Đô3", "Đô4", "Đô5", "Đô6", "Đô7",
-];
+function buildNoteLabelList(): string[] {
+  const labels = new Set<string>();
+  const baseIntl = ["C", "C#", "Db", "D", "D#", "Eb", "E", "F", "F#", "Gb", "G", "G#", "Ab", "A", "A#", "Bb", "B"];
+  const baseVi = ["Đô", "Đô#", "Rêb", "Rê", "Rê#", "Mib", "Mi", "Pha", "Pha#", "Sonb", "Son", "Son#", "Lab", "La", "La#", "Sib", "Si"];
+  const whiteIntl = ["C", "D", "E", "F", "G", "A", "B"];
+  const whiteVi = ["Đô", "Rê", "Mi", "Pha", "Son", "La", "Si"];
 
+  for (const s of baseIntl) labels.add(s);
+  for (const s of baseVi) labels.add(s);
+  for (let oct = 0; oct <= 8; oct++) {
+    labels.add(`C${oct}`);
+    labels.add(`Đô${oct}`);
+  }
+  for (let oct = 1; oct <= 7; oct++) {
+    for (const w of whiteIntl) labels.add(`${w}${oct}`);
+    for (const w of whiteVi) labels.add(`${w}${oct}`);
+  }
+  return Array.from(labels);
+}
+
+const NOTE_LABELS = buildNoteLabelList();
 const FINGER_LABELS = ["1", "2", "3", "4", "5", "L", "R", "Perfect", "Great", "Good", "Miss"];
 
 export function getDprBucket(dpr: number): number {
@@ -56,7 +70,6 @@ function packSprites(
 
   const widths = labels.map((lbl) => Math.ceil(probeCtx.measureText(lbl).width) + padX * 2);
 
-  // Pack cleanly into rows within maxWidth
   let curX = gutter;
   let curY = gutter;
   let usedW = 0;
@@ -87,7 +100,6 @@ function packSprites(
   for (const p of placements) {
     const cx = p.x + p.w * 0.5;
     const cy = p.y + p.h * 0.5;
-    // Subtle dark halo for crisp contrast against colored falling bars
     ctx.lineWidth = Math.max(2, 2.2 * scale);
     ctx.strokeStyle = "rgba(4, 7, 22, 0.85)";
     ctx.strokeText(p.label, cx, cy);
