@@ -3,6 +3,10 @@
   "private": true,
   "version": "1.0.0",
   "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
   "packageManager": "pnpm@12.14.0",
   "scripts": {
     "build:wasm": "cargo build --manifest-path crates/piano-dsp/Cargo.toml --target wasm32-unknown-unknown --release && node -e \"require('fs').mkdirSync('apps/web/public/wasm',{recursive:true});require('fs').copyFileSync('crates/piano-dsp/target/wasm32-unknown-unknown/release/piano_dsp.wasm','apps/web/public/wasm/piano_dsp.wasm')\"",
