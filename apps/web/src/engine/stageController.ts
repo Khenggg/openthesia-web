@@ -4,6 +4,7 @@ import {
   REPLAY_FLAG_MIC_MODE,
   REPLAY_FLAG_VIRTUAL_MIDI,
   type ReplayInputEvent,
+  type WaitCluster,
   WaitModeMatcher,
 } from "@openthesia/shared";
 import type { PianoAudioEngine, ScheduledSongAudioEvent } from "../audio/pianoAudio";
@@ -19,6 +20,7 @@ export interface CompiledSegment {
   focusTip: string;
   usesFlats: boolean;
   bpm: number;
+  clickBpm?: number;
   beatsPerMeasure: number;
   leadInMs: number;
   durationMs: number;
@@ -56,6 +58,10 @@ export interface HudSnapshot {
   freePlayMode: boolean;
   mode: PlayMode;
   handFilter: HandFilter;
+  segmentIndex: number;
+  segmentCount: number;
+  segmentTitle: string;
+  segmentFocusTip: string;
   songTimeMs: number;
   durationMs: number;
   bpm: number;
@@ -70,6 +76,7 @@ export interface HudSnapshot {
   greatCount: number;
   goodCount: number;
   missCount: number;
+  extraPresses: number;
   stars: number;
   sustainPedalDown: boolean;
   loopEnabled: boolean;
@@ -81,6 +88,8 @@ export interface HudSnapshot {
   judgementText: string;
 }
 
+const RHYTHM_HIT_WINDOW_MS = 180;
+
 export class StageController {
   private audio: PianoAudioEngine;
   private midi: MidiInputManager;
@@ -88,6 +97,7 @@ export class StageController {
 
   private lesson: CompiledLesson | null = null;
   private segment: CompiledSegment | null = null;
+  private segmentIndex = 0;
   private notes: StageRenderNote[] = [];
   private waitMatcher: WaitModeMatcher | null = null;
 
@@ -100,6 +110,7 @@ export class StageController {
   private freePlayMode = false;
 
   private scheduledNoteCursor = 0;
+  private rhythmMissCursor = 0;
   private nextClickSongMs = 0;
   private beatCounter = 0;
   private scheduledSongAudioEndMs = 0;
@@ -119,6 +130,7 @@ export class StageController {
   private greatCount = 0;
   private goodCount = 0;
   private missCount = 0;
+  private extraPresses = 0;
   private judgementText = "";
   private judgementAlpha = 0;
 
@@ -136,15 +148,17 @@ export class StageController {
   calibrationOffsetMs = 0;
   metronomeEnabled = true;
   micModeActive = false;
+  rankedLocked = false;
   sustainPedalDown = false;
   loopEnabled = false;
   loopStartMs = 0;
   loopEndMs = 0;
-  rightHandColor: [number, number, number] = [0.84, 0.44, 1.0]; // Electric Orchid #D670FF
-  leftHandColor: [number, number, number] = [0.22, 0.78, 1.0];  // Ice Cyan #38C7FF
+  rightHandColor: [number, number, number] = [0.84, 0.44, 1.0];
+  leftHandColor: [number, number, number] = [0.22, 0.78, 1.0];
 
   private rafId = 0;
   private lastHudPush = 0;
+  private lastStepPerfMs = performance.now();
   private audioSuspendedWarning = false;
   stageActive = true;
 
@@ -156,6 +170,13 @@ export class StageController {
     this.midi = midi;
     this.audio.onAudioSuspendedWhilePlaying = () => {
       this.audioSuspendedWarning = true;
+      this.pushHud(true);
+    };
+    this.audio.onAudioResumed = () => {
+      if (this.audioSuspendedWarning) {
+        this.audioSuspendedWarning = false;
+        this.pushHud(true);
+      }
     };
   }
 
@@ -165,33 +186,83 @@ export class StageController {
     renderer.onVirtualKeyUp = (m) => this.handleUserNoteOff(m);
   }
 
+  private isUserHand(hand: "L" | "R"): boolean {
+    if (this.mode === "Listen") return false;
+    if (this.handFilter === "RightOnly") return hand === "R";
+    if (this.handFilter === "LeftOnly") return hand === "L";
+    return true;
+  }
+
+  private get effectiveClickBpm(): number {
+    if (!this.segment) return 60;
+    return this.segment.clickBpm && this.segment.clickBpm > 0 ? this.segment.clickBpm : this.segment.bpm;
+  }
+
+  private rebuildWaitMatcher(): void {
+    if (!this.segment) {
+      this.waitMatcher = null;
+      return;
+    }
+    const userNotes = this.notes.filter((n) =>
+      this.handFilter === "RightOnly" ? n.hand === "R" : this.handFilter === "LeftOnly" ? n.hand === "L" : true,
+    );
+    const clusters: WaitCluster[] = [];
+    for (let i = 0; i < userNotes.length; ) {
+      const anchor = userNotes[i]!.startMs;
+      const set = new Set<number>([userNotes[i]!.midi]);
+      let j = i + 1;
+      while (j < userNotes.length && userNotes[j]!.startMs - anchor <= 40) {
+        set.add(userNotes[j]!.midi);
+        j++;
+      }
+      clusters.push({ timeMs: anchor, pitches: Array.from(set).sort((a, b) => a - b) });
+      i = j;
+    }
+    this.waitMatcher = new WaitModeMatcher(clusters);
+    this.waitMatcher.syncToTime(this.currentSongMs);
+  }
+
   loadLesson(lesson: CompiledLesson, segmentIdx = 0, modeOverride?: PlayMode): void {
     this.stop();
     this.freePlayMode = false;
     this.lesson = lesson;
-    const seg = lesson.segments[Math.max(0, Math.min(segmentIdx, lesson.segments.length - 1))]!;
+    this.segmentIndex = Math.max(0, Math.min(segmentIdx, lesson.segments.length - 1));
+    const seg = lesson.segments[this.segmentIndex]!;
     this.segment = seg;
     this.mode = modeOverride ?? seg.targetMode;
     this.handFilter = seg.hands;
+    this.tempoScale = 1.0;
+    this.setSustainPedal(false);
     this.loopEnabled = false;
     this.loopStartMs = 0;
     this.loopEndMs = Math.max(2000, seg.durationMs);
-    this.notes = seg.notes.map((n) => ({
-      midi: n.midi,
-      startMs: n.startMs,
-      endMs: n.endMs,
-      hand: n.hand,
-      finger: n.finger,
-      usesFlats: seg.usesFlats,
-    }));
-    this.waitMatcher = new WaitModeMatcher(seg.clusters);
+    this.notes = [...seg.notes]
+      .sort((a, b) => a.startMs - b.startMs || a.midi - b.midi)
+      .map((n) => ({
+        midi: n.midi,
+        startMs: n.startMs,
+        endMs: n.endMs,
+        hand: n.hand,
+        finger: n.finger,
+        usesFlats: seg.usesFlats,
+      }));
+    this.rebuildWaitMatcher();
     this.resetProgressState();
     this.pushHud(true);
+  }
+
+  selectSegment(idx: number): void {
+    if (!this.lesson || idx < 0 || idx >= this.lesson.segments.length) return;
+    this.loadLesson(this.lesson, idx, this.mode);
   }
 
   loadFreePlay(): void {
     this.stop();
     this.freePlayMode = true;
+    this.tempoScale = 1.0;
+    this.setSustainPedal(false);
+    this.loopEnabled = false;
+    this.segmentIndex = 0;
     this.lesson = {
       lessonNumber: 0,
       title: "Chơi tự do (Free Play)",
@@ -211,13 +282,50 @@ export class StageController {
     this.pushHud(true);
   }
 
+  setMode(m: PlayMode): void {
+    if (this.rankedLocked) return;
+    this.mode = m;
+    this.stop();
+  }
+
+  setHandFilter(h: HandFilter): void {
+    if (this.rankedLocked) return;
+    this.handFilter = h;
+    this.rebuildWaitMatcher();
+    this.stop();
+  }
+
+  setRankedLocked(locked: boolean): void {
+    this.rankedLocked = locked;
+    if (locked) {
+      this.mode = "Rhythm";
+      this.handFilter = "BothHands";
+      this.tempoScale = 1.0;
+      this.loopEnabled = false;
+      this.rebuildWaitMatcher();
+      this.stop();
+    }
+  }
+
+  clearAudioSuspendedWarning(): void {
+    this.audioSuspendedWarning = false;
+    this.pushHud(true);
+  }
+
+  private rewindAudioCursors(ms: number): void {
+    const idx = this.notes.findIndex((n) => n.startMs >= ms);
+    this.scheduledNoteCursor = idx < 0 ? this.notes.length : idx;
+    const beatMs = this.effectiveClickBpm > 0 ? 60_000 / this.effectiveClickBpm : 750;
+    this.beatCounter = Math.max(0, Math.ceil(ms / beatMs));
+    this.nextClickSongMs = this.beatCounter * beatMs;
+    this.scheduledSongAudioEndMs = ms;
+    this.prevActivePlaybackMidis.clear();
+  }
+
   private resetProgressState(): void {
     this.currentSongMs = 0;
     this.anchorSongMs = 0;
-    this.scheduledNoteCursor = 0;
-    this.beatCounter = 0;
-    this.nextClickSongMs = 0;
-    this.scheduledSongAudioEndMs = 0;
+    this.rhythmMissCursor = 0;
     this.isWaiting = false;
     this.completed = false;
     this.score = 0;
@@ -227,20 +335,25 @@ export class StageController {
     this.greatCount = 0;
     this.goodCount = 0;
     this.missCount = 0;
+    this.extraPresses = 0;
     this.judgementText = "";
     this.judgementAlpha = 0;
     this.replayEvents = [];
     this.matchedRhythmNotes.clear();
     this.activePlaybackKeys.clear();
-    this.prevActivePlaybackMidis.clear();
+    this.rewindAudioCursors(0);
     this.waitMatcher?.reset(0);
     this.audio.flushSongVoices(-1);
   }
 
   async play(): Promise<void> {
     if (!this.segment) return;
-    await this.audio.ensureUnlocked();
-    this.audioSuspendedWarning = false;
+    const unlocked = await this.audio.ensureUnlocked();
+    this.audioSuspendedWarning = !unlocked;
+    if (!unlocked) {
+      this.pushHud(true);
+      return;
+    }
     if (this.completed) {
       this.resetProgressState();
     }
@@ -248,7 +361,7 @@ export class StageController {
     this.isWaiting = false;
     this.anchorSongMs = this.currentSongMs;
     this.anchorAudioSec = this.audio.getHeardAudioSeconds();
-    this.scheduledSongAudioEndMs = this.currentSongMs;
+    this.rewindAudioCursors(this.currentSongMs);
     this.midi.setHardwareLocalControl(this.localSoundMode);
     this.pushHud(true);
   }
@@ -258,6 +371,7 @@ export class StageController {
     this.isPlaying = false;
     this.audio.flushSongVoices(this.audio.getHeardAudioSeconds());
     this.activePlaybackKeys.clear();
+    this.rewindAudioCursors(this.currentSongMs);
     this.pushHud(true);
   }
 
@@ -267,30 +381,44 @@ export class StageController {
     this.pushHud(true);
   }
 
-  seek(ms: number): void {
+  seek(ms: number, allowDuringRanked = false): void {
     if (!this.segment) return;
+    if (this.rankedLocked && !allowDuringRanked) return;
     const clamped = Math.max(0, Math.min(this.segment.durationMs, ms));
     this.audio.flushSongVoices(-1);
     this.currentSongMs = clamped;
     this.anchorSongMs = clamped;
     this.anchorAudioSec = this.audio.getHeardAudioSeconds();
-    this.scheduledNoteCursor = this.notes.findIndex((n) => n.startMs >= clamped);
-    if (this.scheduledNoteCursor < 0) this.scheduledNoteCursor = this.notes.length;
-    this.scheduledSongAudioEndMs = clamped;
+    this.rewindAudioCursors(clamped);
+
+    // Clear Rhythm matches from seek target onward so loops/rewinds re-score cleanly
+    for (const idx of Array.from(this.matchedRhythmNotes)) {
+      if (this.notes[idx] && this.notes[idx]!.startMs >= clamped) {
+        this.matchedRhythmNotes.delete(idx);
+      }
+    }
+    this.rhythmMissCursor = Math.max(
+      0,
+      this.notes.findIndex((n) => n.startMs >= clamped - RHYTHM_HIT_WINDOW_MS),
+    );
+    if (!this.rankedLocked) {
+      this.replayEvents = [];
+    }
+
     this.waitMatcher?.syncToTime(clamped);
     this.isWaiting = false;
     this.activePlaybackKeys.clear();
-    this.prevActivePlaybackMidis.clear();
     this.pushHud(true);
   }
 
   setTempoScale(scale: number): void {
+    if (this.rankedLocked) return;
     const clamped = Math.max(0.4, Math.min(1.5, scale));
     if (this.isPlaying && !this.isWaiting) {
       this.anchorSongMs = this.currentSongMs;
       this.anchorAudioSec = this.audio.getHeardAudioSeconds();
       this.audio.flushSongVoices(this.anchorAudioSec);
-      this.scheduledSongAudioEndMs = this.currentSongMs;
+      this.rewindAudioCursors(this.currentSongMs);
     }
     this.tempoScale = clamped;
     this.pushHud(true);
@@ -308,24 +436,36 @@ export class StageController {
     this.midi.setHardwareLocalControl(on);
   }
 
+  private getLiveSongMs(): number {
+    if (!this.isPlaying || this.isWaiting) return this.currentSongMs;
+    const nowAudio = this.audio.getHeardAudioSeconds();
+    return this.anchorSongMs + Math.max(0, (nowAudio - this.anchorAudioSec) * 1000 * this.tempoScale);
+  }
+
   handleUserNoteOn(midi: number, velocity: number): void {
-    void this.audio.ensureUnlocked();
+    if (midi < 21 || midi > 108) return;
     this.pressedKeys.add(midi);
     this.audio.noteOnUser(midi, velocity);
     this.renderer?.triggerImpact(midi, midi >= 60 ? "R" : "L", this.rightHandColor, this.leftHandColor);
 
-    if (this.isPlaying) {
+    if (!this.isPlaying || !this.segment || this.mode === "Listen") return;
+
+    const liveMs = this.getLiveSongMs();
+    const compensatedMs = Math.max(0, Math.round(liveMs - this.calibrationOffsetMs));
+
+    if (this.mode === "WaitForNote" && this.waitMatcher) {
+      const cur = this.waitMatcher.currentCluster;
+      if (!this.isWaiting && (!cur || cur.timeMs - liveMs > 350)) {
+        // Too early before next target note enters hit zone
+        return;
+      }
       this.replayEvents.push({
-        timeMs: Math.max(0, Math.round(this.currentSongMs)),
+        timeMs: Math.max(0, Math.round(liveMs)),
         pitch: midi,
         velocity,
         isNoteOn: true,
       });
-    }
 
-    if (!this.isPlaying || !this.segment) return;
-
-    if (this.mode === "WaitForNote" && this.waitMatcher) {
       const res = this.waitMatcher.onNoteOn(midi);
       if (res.matched) {
         this.combo++;
@@ -338,9 +478,11 @@ export class StageController {
           this.isWaiting = false;
           this.anchorSongMs = this.currentSongMs;
           this.anchorAudioSec = this.audio.getHeardAudioSeconds();
+          this.rewindAudioCursors(this.currentSongMs);
         }
       } else if (res.wrongKey) {
         this.combo = 0;
+        this.extraPresses++;
         this.judgementText = "Miss";
         this.judgementAlpha = 0.85;
       }
@@ -348,15 +490,22 @@ export class StageController {
     }
 
     if (this.mode === "Rhythm") {
-      const compensatedMs = this.currentSongMs - this.calibrationOffsetMs;
+      this.replayEvents.push({
+        timeMs: compensatedMs,
+        pitch: midi,
+        velocity,
+        isNoteOn: true,
+      });
+
       let bestIdx = -1;
-      let bestErr = 185;
+      let bestErr = RHYTHM_HIT_WINDOW_MS + 1;
       for (let i = 0; i < this.notes.length; i++) {
         if (this.matchedRhythmNotes.has(i)) continue;
         const n = this.notes[i]!;
+        if (!this.isUserHand(n.hand)) continue;
         if (n.midi !== midi) continue;
         const err = Math.abs(compensatedMs - n.startMs);
-        if (err < bestErr) {
+        if (err <= RHYTHM_HIT_WINDOW_MS && err < bestErr) {
           bestErr = err;
           bestIdx = i;
         }
@@ -382,6 +531,7 @@ export class StageController {
         this.judgementAlpha = 1;
       } else {
         this.combo = 0;
+        this.extraPresses++;
         this.judgementText = "Miss";
         this.judgementAlpha = 0.8;
       }
@@ -389,12 +539,14 @@ export class StageController {
   }
 
   handleUserNoteOff(midi: number): void {
+    if (midi < 21 || midi > 108) return;
     this.pressedKeys.delete(midi);
     this.audio.noteOffUser(midi);
     this.waitMatcher?.onNoteOff(midi);
-    if (this.isPlaying) {
+    if (this.isPlaying && this.mode !== "Listen") {
+      const liveMs = this.getLiveSongMs();
       this.replayEvents.push({
-        timeMs: Math.max(0, Math.round(this.currentSongMs)),
+        timeMs: this.mode === "Rhythm" ? Math.max(0, Math.round(liveMs - this.calibrationOffsetMs)) : Math.max(0, Math.round(liveMs)),
         pitch: midi,
         velocity: 0,
         isNoteOn: false,
@@ -403,9 +555,13 @@ export class StageController {
   }
 
   startLoop(): void {
+    this.lastStepPerfMs = performance.now();
     const tick = () => {
+      const now = performance.now();
+      const dt = Math.min(0.05, Math.max(0.001, (now - this.lastStepPerfMs) / 1000));
+      this.lastStepPerfMs = now;
       if (this.stageActive) {
-        this.step();
+        this.step(dt);
       }
       this.rafId = requestAnimationFrame(tick);
     };
@@ -416,9 +572,13 @@ export class StageController {
     cancelAnimationFrame(this.rafId);
   }
 
-  private step(): void {
+  private get effectiveLoopActive(): boolean {
+    return !this.rankedLocked && this.loopEnabled && this.loopEndMs > this.loopStartMs + 500;
+  }
+
+  private step(dt: number): void {
     if (this.judgementAlpha > 0) {
-      this.judgementAlpha = Math.max(0, this.judgementAlpha - 0.025);
+      this.judgementAlpha = Math.max(0, this.judgementAlpha - dt * 1.5);
     }
 
     if (this.isPlaying && this.segment) {
@@ -427,7 +587,7 @@ export class StageController {
         const elapsedSongMs = Math.max(0, (nowAudio - this.anchorAudioSec) * 1000 * this.tempoScale);
         this.currentSongMs = this.anchorSongMs + elapsedSongMs;
 
-        if (this.loopEnabled && this.loopEndMs > this.loopStartMs + 500 && this.currentSongMs >= this.loopEndMs) {
+        if (this.effectiveLoopActive && this.currentSongMs >= this.loopEndMs) {
           this.seek(this.loopStartMs);
         } else {
           const nextWaitCluster = this.mode === "WaitForNote" ? this.waitMatcher?.currentCluster : null;
@@ -435,29 +595,49 @@ export class StageController {
             this.currentSongMs = nextWaitCluster.timeMs;
             this.isWaiting = true;
             this.audio.flushSongVoices(nowAudio);
+            this.rewindAudioCursors(this.currentSongMs);
           } else {
+            const lookMs = Math.max(90, this.audio.getMeasuredOutputLatencyMs() + 50) * this.tempoScale;
             const barrierSongMs = nextWaitCluster
-              ? Math.min(this.currentSongMs + 90 * this.tempoScale, nextWaitCluster.timeMs)
-              : this.currentSongMs + 90 * this.tempoScale;
+              ? Math.min(this.currentSongMs + lookMs, nextWaitCluster.timeMs)
+              : this.currentSongMs + lookMs;
             this.scheduleSongLookahead(nowAudio, barrierSongMs);
           }
         }
       }
 
-      if (this.currentSongMs >= this.segment.durationMs && !this.completed && !this.loopEnabled) {
+      // Live Miss detection in Rhythm mode (never hides missed notes until song end!)
+      if (this.mode === "Rhythm") {
+        const missCutoff = this.currentSongMs - this.calibrationOffsetMs - RHYTHM_HIT_WINDOW_MS;
+        while (this.rhythmMissCursor < this.notes.length) {
+          const n = this.notes[this.rhythmMissCursor]!;
+          if (n.startMs >= missCutoff) break;
+          if (this.isUserHand(n.hand) && !this.matchedRhythmNotes.has(this.rhythmMissCursor)) {
+            this.matchedRhythmNotes.add(this.rhythmMissCursor);
+            this.missCount++;
+            this.combo = 0;
+            this.judgementText = "Miss";
+            this.judgementAlpha = 0.85;
+          }
+          this.rhythmMissCursor++;
+        }
+      }
+
+      if (this.currentSongMs >= this.segment.durationMs && !this.completed && !this.effectiveLoopActive) {
         this.completed = true;
         this.isPlaying = false;
-        this.missCount = Math.max(0, this.notes.length - (this.perfectCount + this.greatCount + this.goodCount));
+        const userTotal = this.getUserHandNoteCount();
+        this.missCount = Math.max(0, userTotal - (this.perfectCount + this.greatCount + this.goodCount));
         const snap = this.buildHudSnapshot();
         let replay: Uint8Array | null = null;
-        if (this.lesson && !this.micModeActive && this.mode !== "Listen") {
+        if (this.lesson && this.lesson.lessonNumber > 0 && !this.micModeActive && this.mode !== "Listen") {
           try {
             const flags =
               (this.midi.hasVirtualMidi ? REPLAY_FLAG_VIRTUAL_MIDI : 0) |
               (this.micModeActive ? REPLAY_FLAG_MIC_MODE : 0);
             replay = encodeReplayBinary({
               lessonNumber: this.lesson.lessonNumber,
-              mode: this.mode === "WaitForNote" ? 0 : this.mode === "Rhythm" ? 1 : 2,
+              mode: this.mode === "WaitForNote" ? 0 : 1,
               flags,
               durationMs: this.segment.durationMs,
               chartSha256: this.lesson.chartSha256,
@@ -471,7 +651,6 @@ export class StageController {
       }
     }
 
-    // Update upcoming key highlights, Wait targets, and active auto-playing keys (beams + key glow)
     this.upcomingKeys.clear();
     this.targetWaitKeys.clear();
     this.activePlaybackKeys.clear();
@@ -479,7 +658,7 @@ export class StageController {
     if (this.segment) {
       const lookWindow = this.currentSongMs + 350 * this.tempoScale;
       for (const n of this.notes) {
-        if (n.startMs >= this.currentSongMs && n.startMs <= lookWindow) {
+        if (this.isUserHand(n.hand) && n.startMs >= this.currentSongMs && n.startMs <= lookWindow) {
           this.upcomingKeys.add(n.midi);
         }
         if (this.isPlaying && n.startMs <= this.currentSongMs && n.endMs >= this.currentSongMs) {
@@ -491,14 +670,6 @@ export class StageController {
             this.activePlaybackKeys.set(n.midi, n.hand);
             if (!this.prevActivePlaybackMidis.has(n.midi)) {
               this.renderer?.triggerImpact(n.midi, n.hand, this.rightHandColor, this.leftHandColor);
-              if (this.mode === "Listen") {
-                this.combo++;
-                if (this.combo > this.maxCombo) this.maxCombo = this.combo;
-                this.perfectCount++;
-                this.score += 320;
-                this.judgementText = "Perfect";
-                this.judgementAlpha = 0.85;
-              }
             }
           }
         }
@@ -517,7 +688,7 @@ export class StageController {
     this.renderer?.render({
       songTimeMs: this.currentSongMs,
       viewSpanMs: 2600,
-      bpm: this.segment?.bpm ?? 80,
+      bpm: this.effectiveClickBpm,
       beatsPerMeasure: this.segment?.beatsPerMeasure ?? 4,
       notes: this.notes,
       pressedKeys: this.pressedKeys,
@@ -527,6 +698,7 @@ export class StageController {
       showNoteNames: this.showNoteNames,
       showFingerNumbers: this.showFingerNumbers,
       showKeyLabels: this.showKeyLabels,
+      usesFlats: this.segment?.usesFlats ?? false,
       noteLang: this.noteLang,
       rightHandColor: this.rightHandColor,
       leftHandColor: this.leftHandColor,
@@ -550,8 +722,9 @@ export class StageController {
     const msToAudio = (songMs: number) =>
       nowAudio + Math.max(0, (songMs - this.currentSongMs) / (1000 * this.tempoScale));
 
-    if (this.metronomeEnabled && this.segment.bpm > 0) {
-      const beatMs = 60_000 / this.segment.bpm;
+    const clickBpm = this.effectiveClickBpm;
+    if (this.metronomeEnabled && clickBpm > 0) {
+      const beatMs = 60_000 / clickBpm;
       while (this.nextClickSongMs <= barrierSongMs) {
         if (this.nextClickSongMs >= this.currentSongMs - 10) {
           events.push({
@@ -589,24 +762,48 @@ export class StageController {
   }
 
   private computeResponsiveBounds(): { minMidi: number; maxMidi: number } {
-    if (!this.lesson || this.freePlayMode) return { minMidi: 36, maxMidi: 84 };
-    const padLow = 4;
-    const padHigh = 4;
-    const minMidi = Math.max(21, this.lesson.minMidi - padLow);
-    const maxMidi = Math.min(108, Math.max(minMidi + 28, this.lesson.maxMidi + padHigh));
+    const isNarrow = typeof window !== "undefined" && window.innerWidth < 768;
+    if (!this.lesson || this.freePlayMode) {
+      return isNarrow ? { minMidi: 48, maxMidi: 72 } : { minMidi: 36, maxMidi: 84 };
+    }
+    const rawMin = this.lesson.minMidi;
+    const rawMax = this.lesson.maxMidi;
+    const center = (rawMin + rawMax) * 0.5;
+    const minSpanSemitones = isNarrow ? 24 : 36;
+    const span = Math.max(minSpanSemitones, rawMax - rawMin + 8);
+    let minMidi = Math.round(center - span * 0.5);
+    let maxMidi = Math.round(center + span * 0.5);
+    if (minMidi < 21) {
+      maxMidi += 21 - minMidi;
+      minMidi = 21;
+    }
+    if (maxMidi > 108) {
+      minMidi = Math.max(21, minMidi - (maxMidi - 108));
+      maxMidi = 108;
+    }
     return { minMidi, maxMidi };
   }
 
+  private getUserHandNoteCount(): number {
+    if (this.mode === "Listen") return this.notes.length;
+    let count = 0;
+    for (const n of this.notes) {
+      if (this.isUserHand(n.hand)) count++;
+    }
+    return count;
+  }
+
   private buildHudSnapshot(): HudSnapshot {
-    const evaluatedCount = this.perfectCount + this.greatCount + this.goodCount + this.missCount;
+    const evaluatedCount =
+      this.mode === "Listen" ? 0 : this.perfectCount + this.greatCount + this.goodCount + this.missCount;
     const hitScore = this.perfectCount * 100 + this.greatCount * 75 + this.goodCount * 50;
-    const denom = Math.max(1, evaluatedCount || this.notes.length);
+    const denom = Math.max(1, evaluatedCount + Math.floor(this.extraPresses * 0.5));
     const accuracyPct =
-      this.mode === "Listen" && evaluatedCount > 0
-        ? 100
-        : evaluatedCount === 0
-          ? 100
-          : Math.min(100, Math.round((hitScore / denom) * 10) / 10);
+      evaluatedCount === 0
+        ? this.extraPresses > 0
+          ? 0
+          : 100
+        : Math.min(100, Math.round((hitScore / denom) * 10) / 10);
     const stars = evaluatedCount === 0 ? 0 : accuracyPct >= 95 ? 3 : accuracyPct >= 82 ? 2 : accuracyPct >= 65 ? 1 : 0;
 
     return {
@@ -615,20 +812,25 @@ export class StageController {
       freePlayMode: this.freePlayMode,
       mode: this.mode,
       handFilter: this.handFilter,
+      segmentIndex: this.segmentIndex,
+      segmentCount: this.lesson?.segments.length ?? 0,
+      segmentTitle: this.segment?.title ?? "",
+      segmentFocusTip: this.segment?.focusTip ?? this.lesson?.focusTip ?? "",
       songTimeMs: Math.round(this.currentSongMs),
       durationMs: this.segment?.durationMs ?? 0,
-      bpm: this.segment?.bpm ?? 60,
+      bpm: this.effectiveClickBpm,
       tempoScale: this.tempoScale,
       score: this.score,
       combo: this.combo,
       maxCombo: this.maxCombo,
       accuracyPct,
       evaluatedCount,
-      totalNotes: this.notes.length,
+      totalNotes: this.getUserHandNoteCount(),
       perfectCount: this.perfectCount,
       greatCount: this.greatCount,
       goodCount: this.goodCount,
       missCount: this.missCount,
+      extraPresses: this.extraPresses,
       stars,
       sustainPedalDown: this.sustainPedalDown,
       loopEnabled: this.loopEnabled,

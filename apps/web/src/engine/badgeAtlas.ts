@@ -24,6 +24,12 @@ function buildNoteLabelList(): string[] {
 
   for (const s of baseIntl) labels.add(s);
   for (const s of baseVi) labels.add(s);
+
+  // Include A0, B0, C0..C8 for full 88-key range
+  labels.add("A0");
+  labels.add("B0");
+  labels.add("La0");
+  labels.add("Si0");
   for (let oct = 0; oct <= 8; oct++) {
     labels.add(`C${oct}`);
     labels.add(`Đô${oct}`);
@@ -60,13 +66,15 @@ function packSprites(
   scale: number,
   fontPx: number,
   maxWidth: number,
+  fontWeight = 600,
 ): { canvas: OffscreenCanvas | HTMLCanvasElement; uvs: Record<string, SpriteUv> } {
-  const gutter = Math.ceil(3 * scale);
-  const padX = Math.ceil(6 * scale);
-  const cellH = Math.ceil((fontPx + 10) * scale);
+  const safeMaxW = Math.min(2048, Math.max(512, maxWidth));
+  const gutter = Math.ceil(4 * scale);
+  const padX = Math.ceil(5 * scale);
+  const cellH = Math.ceil((fontPx + 8) * scale);
   const probeCanvas = makeCanvas(256, 64);
   const probeCtx = probeCanvas.getContext("2d") as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
-  probeCtx.font = `700 ${Math.round(fontPx * scale)}px "Inter", "Segoe UI", system-ui, sans-serif`;
+  probeCtx.font = `${fontWeight} ${Math.round(fontPx * scale)}px "Inter", "Segoe UI", system-ui, sans-serif`;
 
   const widths = labels.map((lbl) => Math.ceil(probeCtx.measureText(lbl).width) + padX * 2);
 
@@ -77,10 +85,11 @@ function packSprites(
 
   for (let i = 0; i < labels.length; i++) {
     const w = widths[i]!;
-    if (curX + w + gutter > maxWidth) {
+    if (curX + w + gutter > safeMaxW) {
       curX = gutter;
       curY += cellH + gutter;
     }
+    if (curY + cellH + gutter > 2048) break;
     placements.push({ label: labels[i]!, x: curX, y: curY, w, h: cellH });
     usedW = Math.max(usedW, curX + w + gutter);
     curX += w + gutter;
@@ -92,18 +101,16 @@ function packSprites(
   const canvas = makeCanvas(texW, texH);
   const ctx = canvas.getContext("2d") as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
   ctx.clearRect(0, 0, texW, texH);
-  ctx.font = `700 ${Math.round(fontPx * scale)}px "Inter", "Segoe UI", system-ui, sans-serif`;
+  // Crisp un-stroked white glyphs so tint multiplication stays sharp at all DPR levels
+  ctx.font = `${fontWeight} ${Math.round(fontPx * scale)}px "Inter", "Segoe UI", system-ui, sans-serif`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
+  ctx.fillStyle = "#ffffff";
 
   const uvs: Record<string, SpriteUv> = {};
   for (const p of placements) {
     const cx = p.x + p.w * 0.5;
     const cy = p.y + p.h * 0.5;
-    ctx.lineWidth = Math.max(2, 2.2 * scale);
-    ctx.strokeStyle = "rgba(4, 7, 22, 0.85)";
-    ctx.strokeText(p.label, cx, cy);
-    ctx.fillStyle = "#ffffff";
     ctx.fillText(p.label, cx, cy);
 
     uvs[p.label] = {
@@ -127,8 +134,9 @@ function nextPow2(v: number): number {
 
 export function buildDualSpriteAtlases(dpr: number): DualAtlasBundle {
   const bucketScale = getDprBucket(dpr);
-  const atlasA = packSprites(NOTE_LABELS, bucketScale, 15, 1024 * bucketScale);
-  const atlasB = packSprites(FINGER_LABELS, bucketScale, 15, 1024 * bucketScale);
+  const safeWidth = Math.min(2048, Math.round(1024 * Math.min(2, bucketScale)));
+  const atlasA = packSprites(NOTE_LABELS, bucketScale, 16, safeWidth, 600);
+  const atlasB = packSprites(FINGER_LABELS, bucketScale, 18, safeWidth, 700);
   return {
     noteCanvas: atlasA.canvas,
     fingerCanvas: atlasB.canvas,

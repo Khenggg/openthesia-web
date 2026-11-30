@@ -436,28 +436,31 @@ export class D1RepositoryBundle implements AuthRepo, RankedRepo, LeaderboardRepo
   }
 
   async getGlobalTopSnapshot(limitPerLesson: number): Promise<Record<number, RankedScoreEntry[]>> {
-    // Lightweight snapshot query capped cleanly to keep D1 rows read bounded
-    const rows = await this.db
-      .select({
-        lessonNumber: rankedScoresSqlite.lessonNumber,
-        userId: rankedScoresSqlite.userId,
-        displayName: usersSqlite.displayName,
-        score: rankedScoresSqlite.score,
-        accuracyBp: rankedScoresSqlite.accuracyBp,
-        maxCombo: rankedScoresSqlite.maxCombo,
-        suspiciousFlags: rankedScoresSqlite.suspiciousFlags,
-        updatedAt: rankedScoresSqlite.updatedAt,
-      })
-      .from(rankedScoresSqlite)
-      .innerJoin(usersSqlite, eq(rankedScoresSqlite.userId, usersSqlite.id))
-      .where(isNull(usersSqlite.bannedAt))
-      .orderBy(desc(rankedScoresSqlite.score))
-      .limit(500);
+    const safePerLesson = Math.max(1, Math.min(50, limitPerLesson));
+    const rows = await this.db.all<RankedScoreEntry>(sql`
+      SELECT lessonNumber, userId, displayName, score, accuracyBp, maxCombo, suspiciousFlags, updatedAt
+      FROM (
+        SELECT
+          rs.lesson_number AS lessonNumber,
+          rs.user_id AS userId,
+          u.display_name AS displayName,
+          rs.score AS score,
+          rs.accuracy_bp AS accuracyBp,
+          rs.max_combo AS maxCombo,
+          rs.suspicious_flags AS suspiciousFlags,
+          rs.updated_at AS updatedAt,
+          ROW_NUMBER() OVER (PARTITION BY rs.lesson_number ORDER BY rs.score DESC) AS rn
+        FROM ranked_scores rs
+        INNER JOIN users u ON rs.user_id = u.id
+        WHERE u.banned_at IS NULL
+      ) ranked
+      WHERE rn <= ${safePerLesson}
+    `);
 
     const out: Record<number, RankedScoreEntry[]> = {};
     for (const r of rows) {
       const list = (out[r.lessonNumber] ??= []);
-      if (list.length < limitPerLesson) list.push(r);
+      list.push(r);
     }
     return out;
   }

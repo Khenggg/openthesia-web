@@ -1,4 +1,4 @@
-import { formatMidiNoteName, isBlackMidiKey, type NoteLang } from "@openthesia/shared";
+import { formatMidiNoteName, type NoteLang } from "@openthesia/shared";
 import { buildDualSpriteAtlases, getDprBucket, type DualAtlasBundle, type SpriteUv } from "./badgeAtlas";
 
 export interface StageRenderNote {
@@ -23,6 +23,7 @@ export interface StageRenderFrameState {
   showNoteNames: boolean;
   showFingerNumbers: boolean;
   showKeyLabels: boolean;
+  usesFlats: boolean;
   noteLang: NoteLang;
   rightHandColor: [number, number, number];
   leftHandColor: [number, number, number];
@@ -71,7 +72,7 @@ interface SparkParticle {
 const PERSPECTIVE_K = 2.65;
 const TOP_WIDTH_SCALE = 0.36;
 
-// mode 0 = Beveled Solid/Note, mode 1 = Textured Sprite, mode 2 = Vertical Glow/Key Shading, mode 3 = Radial Spark/Halo
+// Modes: 0=Solid, 1=Sprite, 2=VerticalGrad, 3=RadialGlow, 4=SDF Rounded Glass-Neon Capsule, 5=Feathered Outer Bloom
 const MAX_QUAD_INSTANCES = 6144;
 const INSTANCE_STRIDE_FLOATS = 16; // iTop(4) + iBot(4) + iUv(4) + iColor(4)
 
@@ -80,12 +81,12 @@ precision highp float;
 layout(location=0) in vec2 aCorner;
 layout(location=1) in vec4 iTop;   // tlX, trX, topY, botY
 layout(location=2) in vec4 iBot;   // blX, brX, mode, param
-layout(location=3) in vec4 iUv;    // u0, v0, u1, v1
+layout(location=3) in vec4 iUv;    // sprite uv OR (widthPx, heightPx, edgeExtra, unused)
 layout(location=4) in vec4 iColor; // rgba
 
 uniform vec2 uResolution;
 out vec2 vLocal;
-out vec2 vUv;
+out vec4 vUv;
 out vec4 vColor;
 out float vMode;
 out float vParam;
@@ -100,7 +101,11 @@ void main() {
   vLocal = aCorner;
   vMode = iBot.z;
   vParam = iBot.w;
-  vUv = mix(iUv.xy, iUv.zw, aCorner);
+  if (vMode > 0.5 && vMode < 1.5) {
+    vUv = vec4(mix(iUv.xy, iUv.zw, aCorner), 0.0, 0.0);
+  } else {
+    vUv = iUv;
+  }
   vColor = iColor;
 }
 `;
@@ -108,38 +113,61 @@ void main() {
 const QUAD_FS = `#version 300 es
 precision mediump float;
 in vec2 vLocal;
-in vec2 vUv;
+in vec4 vUv;
 in vec4 vColor;
 in float vMode;
 in float vParam;
 uniform sampler2D uTex;
 out vec4 outColor;
 
+float sdRoundBox(vec2 p, vec2 b, float r) {
+  vec2 q = abs(p) - b + vec2(r);
+  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
 void main() {
   if (vMode > 0.5 && vMode < 1.5) {
-    vec4 t = texture(uTex, vUv);
+    vec4 t = texture(uTex, vUv.xy);
     outColor = t * vColor;
   } else if (vMode >= 1.5 && vMode < 2.5) {
-    // Vertical gradient / key shading / light beam
-    // param > 0 => light beam fade upward (strong at bottom vLocal.y=1, fade at top vLocal.y=0)
-    // param < 0 => top-down fade (strong at top vLocal.y=0, fade at bottom vLocal.y=1)
-    float edgeFade = 1.0 - smoothstep(0.0, 0.25, min(vLocal.x, 1.0 - vLocal.x));
+    float edgeFade = 1.0 - smoothstep(0.0, 0.28, min(vLocal.x, 1.0 - vLocal.x));
     float grad = vParam >= 0.0 ? pow(vLocal.y, max(0.5, vParam)) : pow(1.0 - vLocal.y, max(0.5, -vParam));
-    float centerBoost = vParam >= 0.5 ? (1.0 - edgeFade * 0.55) : 1.0;
+    float centerBoost = vParam >= 0.5 ? (1.0 - edgeFade * 0.50) : 1.0;
     outColor = vec4(vColor.rgb, vColor.a * grad * centerBoost);
-  } else if (vMode >= 2.5) {
-    // Soft radial glow / stardust sparkle / halo
+  } else if (vMode >= 2.5 && vMode < 3.5) {
     vec2 d = (vLocal - vec2(0.5)) * 2.0;
     float r = length(d);
     float falloff = pow(clamp(1.0 - r, 0.0, 1.0), max(1.0, vParam));
     outColor = vec4(vColor.rgb, vColor.a * falloff);
+  } else if (vMode >= 3.5 && vMode < 4.5) {
+    // Mode 4: Anti-aliased SDF Rounded Glass-Neon Capsule / Frosted Pill
+    vec2 size = max(vec2(2.0), vUv.xy);
+    float radius = clamp(vParam, 0.0, min(size.x, size.y) * 0.48);
+    vec2 pos = (vLocal - 0.5) * size;
+    float d = sdRoundBox(pos, size * 0.5, radius);
+    float alphaMask = 1.0 - smoothstep(-0.75, 0.75, d);
+    if (alphaMask <= 0.005) discard;
+    float rim = smoothstep(-2.0, -0.2, d) * vUv.z;
+    float coreSheen = (1.0 - abs(vLocal.x - 0.5) * 1.65) * 0.16 * vUv.z;
+    float vertLift = (vLocal.y * 0.14) * vUv.z;
+    vec3 col = vColor.rgb + vec3(0.24 * rim + coreSheen + vertLift);
+    outColor = vec4(col, vColor.a * alphaMask);
+  } else if (vMode >= 4.5) {
+    // Mode 5: Feathered Outer Neon Bloom (smooth radial falloff, zero hard border)
+    vec2 size = max(vec2(4.0), vUv.xy);
+    float spread = max(2.0, vParam);
+    vec2 innerHalf = max(vec2(1.0), size * 0.5 - vec2(spread));
+    float radius = min(innerHalf.x, innerHalf.y) * 0.45;
+    float d = sdRoundBox((vLocal - 0.5) * size, innerHalf, radius);
+    float normDist = clamp(1.0 - d / spread, 0.0, 1.0);
+    float falloff = pow(normDist, 2.35);
+    outColor = vec4(vColor.rgb, vColor.a * falloff);
   } else {
-    // Mode 0: Crisp glass-neon panel or flat solid with subtle bevel & rounded corner softness
     float edgeX = min(vLocal.x, 1.0 - vLocal.x);
     float edgeY = min(vLocal.y, 1.0 - vLocal.y);
-    float rim = 1.0 - smoothstep(0.0, 0.09, min(edgeX, edgeY));
+    float rim = 1.0 - smoothstep(0.0, 0.08, min(edgeX, edgeY));
     float centerSheen = (1.0 - abs(vLocal.x - 0.5) * 2.0) * vParam;
-    vec3 col = vColor.rgb + vec3(0.16 * rim + 0.14 * centerSheen);
+    vec3 col = vColor.rgb + vec3(0.14 * rim + 0.12 * centerSheen);
     outColor = vec4(col, vColor.a);
   }
 }
@@ -192,11 +220,11 @@ export class TwilightWebGl2Renderer {
   private instanceData = new Float32Array(MAX_QUAD_INSTANCES * INSTANCE_STRIDE_FLOATS);
   private instanceCount = 0;
   private hitLineY = 500;
+  private lastSyncedKeyboardH = 0;
   private keyRects: KeyRect[] = [];
   private keyByMidi = new Map<number, KeyRect>();
   private contextLost = false;
 
-  // Live VFX ring buffers (fixed size, zero GC)
   private pillars: ImpactPillar[] = Array.from({ length: 36 }, () => ({
     active: false, midi: 0, r: 0.4, g: 0.7, b: 1, life: 0, maxLife: 0.55,
   }));
@@ -250,8 +278,8 @@ export class TwilightWebGl2Renderer {
       r,
       g,
       b,
-      life: 0.55,
-      maxLife: 0.55,
+      life: 0.52,
+      maxLife: 0.52,
     };
     this.pillarCursor = (this.pillarCursor + 1) % this.pillars.length;
 
@@ -429,36 +457,85 @@ export class TwilightWebGl2Renderer {
     this.instanceCount++;
   }
 
-  private pushSolid(
-    x: number,
-    y: number,
-    w: number,
-    h: number,
-    r: number,
-    g: number,
-    b: number,
-    a: number,
-    sheen = 0,
-  ): void {
-    this.pushTrap(x, x + w, x, x + w, y, y + h, 0, sheen, 0, 0, -1, -1, r, g, b, a);
+  private pushSolid(x: number, y: number, w: number, h: number, r: number, g: number, b: number, a: number, sheen = 0): void {
+    this.pushTrap(x, x + w, x, x + w, y, y + h, 0, sheen, 0, 0, 0, 0, r, g, b, a);
   }
 
-  private pushGrad(
-    x: number,
-    y: number,
-    w: number,
-    h: number,
+  private pushRoundedTrap(
+    tlX: number,
+    trX: number,
+    blX: number,
+    brX: number,
+    topY: number,
+    botY: number,
+    radiusPx: number,
+    glassWeight: number,
     r: number,
     g: number,
     b: number,
     a: number,
-    gradParam: number,
   ): void {
-    this.pushTrap(x, x + w, x, x + w, y, y + h, 2, gradParam, 0, 0, -1, -1, r, g, b, a);
+    const avgW = Math.max(4, ((trX - tlX) + (brX - blX)) * 0.5);
+    const h = Math.max(3, botY - topY);
+    this.pushTrap(tlX, trX, blX, brX, topY, botY, 4, radiusPx, avgW, h, glassWeight, 0, r, g, b, a);
+  }
+
+  private pushRoundedRect(
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    radiusPx: number,
+    glassWeight: number,
+    r: number,
+    g: number,
+    b: number,
+    a: number,
+  ): void {
+    this.pushTrap(x, x + w, x, x + w, y, y + h, 4, radiusPx, w, h, glassWeight, 0, r, g, b, a);
+  }
+
+  private pushBloomTrap(
+    tlX: number,
+    trX: number,
+    blX: number,
+    brX: number,
+    topY: number,
+    botY: number,
+    spreadPx: number,
+    r: number,
+    g: number,
+    b: number,
+    a: number,
+  ): void {
+    const avgW = Math.max(8, ((trX - tlX) + (brX - blX)) * 0.5 + spreadPx * 2);
+    const h = Math.max(8, botY - topY + spreadPx * 1.4);
+    this.pushTrap(
+      tlX - spreadPx * 0.55,
+      trX + spreadPx * 0.55,
+      blX - spreadPx,
+      brX + spreadPx,
+      Math.max(0, topY - spreadPx * 0.45),
+      botY + spreadPx * 0.55,
+      5,
+      spreadPx,
+      avgW,
+      h,
+      0,
+      0,
+      r,
+      g,
+      b,
+      a,
+    );
+  }
+
+  private pushGrad(x: number, y: number, w: number, h: number, r: number, g: number, b: number, a: number, gradParam: number): void {
+    this.pushTrap(x, x + w, x, x + w, y, y + h, 2, gradParam, 0, 0, 0, 0, r, g, b, a);
   }
 
   private pushGlow(cx: number, cy: number, radiusX: number, radiusY: number, r: number, g: number, b: number, a: number, power = 2.0): void {
-    this.pushTrap(cx - radiusX, cx + radiusX, cx - radiusX, cx + radiusX, cy - radiusY, cy + radiusY, 3, power, 0, 0, -1, -1, r, g, b, a);
+    this.pushTrap(cx - radiusX, cx + radiusX, cx - radiusX, cx + radiusX, cy - radiusY, cy + radiusY, 3, power, 0, 0, 0, 0, r, g, b, a);
   }
 
   private pushSprite(x: number, y: number, w: number, h: number, uv: SpriteUv, r: number, g: number, b: number, a: number): void {
@@ -504,7 +581,7 @@ export class TwilightWebGl2Renderer {
   }
 
   private computeWhiteWindow(widthCss: number, focusZoom: boolean, minMidi: number, maxMidi: number): [number, number] {
-    if (!focusZoom && widthCss >= 768) {
+    if (!focusZoom) {
       return [0, WHITE_KEYS_MIDI.length - 1];
     }
     const clampedMin = Math.max(21, Math.min(108, minMidi));
@@ -555,7 +632,6 @@ export class TwilightWebGl2Renderer {
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
-    // 1. Concert Hall Backdrop
     gl.useProgram(this.bgProg);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.bgTex ?? this.whiteTex);
@@ -563,9 +639,14 @@ export class TwilightWebGl2Renderer {
     gl.bindVertexArray(this.bgVao);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-    // 2. Desktop-parity keyboard layout (~24% height, Focus Zoom to Concert 4-octave view by default)
-    const keyboardH = Math.max(108, Math.min(200, heightCss * 0.24));
+    // Sync exact clamped keyboard height CSS variable for HUD rim anchoring
+    const keyboardH = Math.round(Math.max(108, Math.min(200, heightCss * 0.24)));
+    if (keyboardH !== this.lastSyncedKeyboardH) {
+      this.lastSyncedKeyboardH = keyboardH;
+      this.canvas.parentElement?.style.setProperty("--keyboard-h", `${keyboardH}px`);
+    }
     this.hitLineY = heightCss - keyboardH;
+
     const [startW, endW] = this.computeWhiteWindow(widthCss, state.focusZoom, state.minVisibleMidi, state.maxVisibleMidi);
     const visibleWhiteCount = Math.max(1, endW - startW + 1);
     const padX = widthCss * 0.006;
@@ -584,9 +665,10 @@ export class TwilightWebGl2Renderer {
       this.keyByMidi.set(m, kr);
     }
 
+    // Stop at visibleWhiteCount - 1 so rightmost black key never clips off screen
     const blackW = whiteW * 0.56;
     const blackH = keyboardH * 0.64;
-    for (let idx = 0; idx < visibleWhiteCount; idx++) {
+    for (let idx = 0; idx < visibleWhiteCount - 1; idx++) {
       const wm = WHITE_KEYS_MIDI[startW + idx]!;
       const pc = ((wm % 12) + 12) % 12;
       if (pc === 4 || pc === 11 || wm + 1 > 108) continue;
@@ -629,23 +711,22 @@ export class TwilightWebGl2Renderer {
         const [lxB, pyB] = projectPoint(originX, yB);
         const [rxB] = projectPoint(rightX, yB);
         const alpha = 0.20 + 0.34 * ((b + 0.5) / bands);
-        this.pushTrap(lxA, rxA, lxB, rxB, pyA, pyB, 0, 0, 0, 0, -1, -1, 0.025, 0.04, 0.145, alpha);
+        this.pushTrap(lxA, rxA, lxB, rxB, pyA, pyB, 0, 0, 0, 0, 0, 0, 0.025, 0.04, 0.145, alpha);
         if (b >= bands / 2) {
           const sheenFrac = ((b + 0.5) / bands - 0.5) * 2;
           const insA = (rxA - lxA) * 0.25;
           const insB = (rxB - lxB) * 0.25;
           this.pushTrap(
             lxA + insA, rxA - insA, lxB + insB, rxB - insB,
-            pyA, pyB, 0, 0, 0, 0, -1, -1, 0.28, 0.44, 0.92, 0.13 * sheenFrac,
+            pyA, pyB, 0, 0, 0, 0, 0, 0, 0.28, 0.44, 0.92, 0.13 * sheenFrac,
           );
         }
       }
 
-      // Outer glowing highway boundary rails
       const [tlX, pyTop] = projectPoint(originX, 46);
       const [trX] = projectPoint(rightX, 46);
-      this.pushTrap(tlX - 3, tlX + 2, originX - 4, originX + 3, pyTop, hitY, 2, 1.3, 0, 0, -1, -1, 0.48, 0.68, 1.0, 0.45);
-      this.pushTrap(trX - 2, trX + 3, rightX - 3, rightX + 4, pyTop, hitY, 2, 1.3, 0, 0, -1, -1, 0.62, 0.52, 1.0, 0.45);
+      this.pushTrap(tlX - 3, tlX + 2, originX - 4, originX + 3, pyTop, hitY, 2, 1.3, 0, 0, 0, 0, 0.48, 0.68, 1.0, 0.45);
+      this.pushTrap(trX - 2, trX + 3, rightX - 3, rightX + 4, pyTop, hitY, 2, 1.3, 0, 0, 0, 0, 0.62, 0.52, 1.0, 0.45);
     } else {
       this.pushSolid(originX, 0, usableW, hitY, 0.04, 0.06, 0.16, 0.42);
     }
@@ -659,7 +740,7 @@ export class TwilightWebGl2Renderer {
       const [gxTop, pyTop] = projectPoint(gxBot, 48);
       const w = pc === 0 ? 1.5 : 0.9;
       const a = pc === 0 ? 0.24 : 0.10;
-      this.pushTrap(gxTop - w * 0.4, gxTop + w * 0.4, gxBot - w * 0.6, gxBot + w * 0.6, pyTop, hitY, 2, 1.4, 0, 0, -1, -1, 0.68, 0.82, 1.0, a);
+      this.pushTrap(gxTop - w * 0.4, gxTop + w * 0.4, gxBot - w * 0.6, gxBot + w * 0.6, pyTop, hitY, 2, 1.4, 0, 0, 0, 0, 0.68, 0.82, 1.0, a);
     }
 
     // Horizontal measure barlines
@@ -679,29 +760,39 @@ export class TwilightWebGl2Renderer {
       }
     }
 
-    // Active Key Impact Light Beams rising from the hit line
-    const beamH = Math.min(260, hitY * 0.46);
+    // Rising Neon Impact Pillars + Active Held Light Beams (Perspective Slope Aligned)
+    const beamH = Math.min(260, hitY * 0.48);
+    for (const p of this.pillars) {
+      if (!p.active) continue;
+      const kr = this.keyByMidi.get(p.midi);
+      if (!kr) continue;
+      const alpha = Math.max(0, p.life / p.maxLife);
+      const bw = Math.max(10, (kr.x2 - kr.x1) * 1.4);
+      const bx = (kr.x1 + kr.x2) * 0.5 - bw * 0.5;
+      const [tlx, pyBeam] = projectPoint(bx, hitY - beamH);
+      const [trx] = projectPoint(bx + bw, hitY - beamH);
+      this.pushTrap(tlx, trx, bx, bx + bw, pyBeam, hitY, 2, 1.9, 0, 0, 0, 0, p.r, p.g, p.b, 0.24 * alpha);
+    }
+
     for (const kr of this.keyRects) {
       const activeHand = state.activePlaybackKeys.get(kr.midi);
       const isPressed = state.pressedKeys.has(kr.midi) || Boolean(activeHand);
       const flash = this.impactFlash[kr.midi] ?? 0;
       if (!isPressed && flash <= 0.05) continue;
       const strength = Math.max(isPressed ? 0.68 : 0, flash);
-      const isRight = activeHand ? activeHand === "R" : (this.impactFlash[kr.midi]! > 0.05 ? this.impactIsRight[kr.midi] === 1 : kr.midi >= 60);
+      const isRight = activeHand
+        ? activeHand === "R"
+        : (this.impactFlash[kr.midi]! > 0.05 ? this.impactIsRight[kr.midi] === 1 : kr.midi >= 60);
       const [hr, hg, hb] = isRight ? state.rightHandColor : state.leftHandColor;
       const bw = Math.max(8, (kr.x2 - kr.x1) * 1.45);
       const bx = (kr.x1 + kr.x2) * 0.5 - bw * 0.5;
-      const [tlx] = projectPoint(bx + bw * 0.14, hitY - beamH);
-      const [trx] = projectPoint(bx + bw * 0.86, hitY - beamH);
-      this.pushTrap(tlx, trx, bx, bx + bw, hitY - beamH, hitY, 2, 1.8, 0, 0, -1, -1, hr, hg, hb, 0.26 * strength);
+      const [tlx, pyBeam] = projectPoint(bx, hitY - beamH);
+      const [trx] = projectPoint(bx + bw, hitY - beamH);
+      this.pushTrap(tlx, trx, bx, bx + bw, pyBeam, hitY, 2, 1.8, 0, 0, 0, 0, hr, hg, hb, 0.25 * strength);
       this.pushGlow((kr.x1 + kr.x2) * 0.5, hitY - 4, bw * 0.9, 26, hr, hg, hb, 0.48 * strength, 2.2);
     }
 
-    // Hit line glow strip + outer soft bloom
-    this.pushSolid(0, hitY - 4, widthCss, 8, 0.22, 0.68, 1.0, 0.20);
-    this.pushSolid(0, hitY - 2, widthCss, 3, 0.36, 0.84, 1.0, 0.92);
-
-    // Horizon C octave markers along top fade band
+    // Horizon C octave markers
     const topCBadges: Array<{ x: number; uv: SpriteUv }> = [];
     if (this.atlases && visibleWhiteCount <= 36) {
       for (let idx = 0; idx < visibleWhiteCount; idx++) {
@@ -715,7 +806,7 @@ export class TwilightWebGl2Renderer {
       }
     }
 
-    // 4. 3D Perspective Glass-Neon Falling Notes + Dual-Tier Pills
+    // 4. SDF Rounded Translucent Glass-Neon Falling Notes + Feathered Bloom + Dual-Tier Pills
     interface QueuedBadge {
       cx: number;
       cy: number;
@@ -737,7 +828,7 @@ export class TwilightWebGl2Renderer {
       const clampedBot = Math.min(hitY, rawBot);
       if (clampedBot - clampedTop < 2) continue;
 
-      const xInset = kr.isBlack ? 0.5 : 1.2;
+      const xInset = kr.isBlack ? 0.5 : 1.4;
       const x1 = kr.x1 + xInset;
       const x2 = kr.x2 - xInset;
       const [tlX, projTopY] = projectPoint(x1, clampedTop);
@@ -745,40 +836,62 @@ export class TwilightWebGl2Renderer {
       const [blX, projBotY, botScale] = projectPoint(x1, clampedBot);
       const [brX] = projectPoint(x2, clampedBot);
 
-      const finalTopY = projBotY - projTopY < 6 * botScale ? Math.max(0, projBotY - 6 * botScale) : projTopY;
+      const finalTopY = projBotY - projTopY < 7 * botScale ? Math.max(0, projBotY - 7 * botScale) : projTopY;
       const horizonAlpha = Math.max(0, Math.min(1, (projBotY - 34) / 62));
       if (horizonAlpha <= 0.02) continue;
 
       const activeHit = n.startMs <= songT && n.endMs >= songT;
       const [cr, cg, cb] = n.hand === "R" ? state.rightHandColor : state.leftHandColor;
-      const boost = activeHit ? 0.18 : 0;
+      const boost = activeHit ? 0.16 : 0;
       const nr = Math.min(1, cr + boost);
       const ng = Math.min(1, cg + boost);
       const nb = Math.min(1, cb + boost);
 
-      // Soft outer neon halo trapezoid
-      const haloPad = 4.2 * botScale;
-      this.pushTrap(
-        tlX - haloPad * 0.5, trX + haloPad * 0.5, blX - haloPad, brX + haloPad,
-        Math.max(0, finalTopY - 2), Math.min(hitY, projBotY + 2),
-        0, 0, 0, 0, -1, -1, nr, ng, nb, 0.22 * horizonAlpha,
-      );
+      // Feathered Outer Neon Bloom (Mode 5 - zero hard outline!)
+      this.pushBloomTrap(tlX, trX, blX, brX, finalTopY, projBotY, 8 * botScale, nr, ng, nb, (activeHit ? 0.42 : 0.30) * horizonAlpha);
 
-      // Glass-neon main note body + inner specular sheen
-      this.pushTrap(
-        tlX, trX, blX, brX, finalTopY, projBotY,
-        0, 0.35, 0, 0, -1, -1, nr, ng, nb, (activeHit ? 0.94 : 0.84) * horizonAlpha,
-      );
+      // SDF Rounded Translucent Glass-Neon Body (Mode 4)
+      const bodyAlpha = (kr.isBlack ? 0.74 : 0.64) + (activeHit ? 0.12 : 0);
+      this.pushRoundedTrap(tlX, trX, blX, brX, finalTopY, projBotY, 6 * botScale, 1.0, nr, ng, nb, bodyAlpha * horizonAlpha);
 
-      // Luminous bright white leading hit-cap at bottom edge
-      const capH = Math.min(projBotY - finalTopY, Math.max(4, 10 * botScale));
+      // Rounded Pill Hit-Cap flush at bottom (pastel halo pill + bright white inner core pill)
+      const capH = Math.min(projBotY - finalTopY, Math.max(5.5, 11 * botScale));
       const capTop = projBotY - capH;
       const tCap = (capTop - finalTopY) / Math.max(1, projBotY - finalTopY);
       const cLx = tlX + (blX - tlX) * tCap;
       const cRx = trX + (brX - trX) * tCap;
-      this.pushTrap(cLx + 1, cRx - 1, blX + 1, brX - 1, capTop, projBotY, 0, 0, 0, 0, -1, -1, 1, 1, 1, 0.86 * horizonAlpha);
+      const pillL = Math.min(cLx, blX) + 1;
+      const pillR = Math.max(cRx, brX) - 1;
+      if (pillR > pillL + 3) {
+        this.pushRoundedRect(
+          pillL,
+          capTop,
+          pillR - pillL,
+          capH,
+          capH * 0.48,
+          0.4,
+          Math.min(1, nr * 0.45 + 0.55),
+          Math.min(1, ng * 0.45 + 0.55),
+          Math.min(1, nb * 0.45 + 0.55),
+          0.95 * horizonAlpha,
+        );
+        if (pillR - pillL > 6 && capH >= 6) {
+          this.pushRoundedRect(
+            pillL + 2,
+            capTop + capH * 0.24,
+            pillR - pillL - 4,
+            capH * 0.52,
+            capH * 0.26,
+            0,
+            1,
+            1,
+            1,
+            0.94 * horizonAlpha,
+          );
+        }
+      }
 
-      // Prepare Dual-Tier Badge inside frosted pill strictly above the luminous hit cap
+      // Dual-Tier Badge inside SDF Rounded Frosted Glass Pill
       const availH = Math.max(0, capTop - finalTopY - 2);
       const midY = (finalTopY + capTop) * 0.5;
       const midT = (midY - finalTopY) / Math.max(1, projBotY - finalTopY);
@@ -794,38 +907,45 @@ export class TwilightWebGl2Renderer {
         const fingerUv = state.showFingerNumbers && fingerText ? this.atlases.fingerUvs[fingerText] : undefined;
 
         if (noteUv || fingerUv) {
-          const canStack = Boolean(noteUv && fingerUv && availH >= 28 && midW >= 16);
-          const pillW = Math.min(midW - 4, Math.max(noteUv?.w ?? 0, fingerUv?.w ?? 0) + 8);
+          const canStack = Boolean(noteUv && fingerUv && availH >= 26 && midW >= 16);
+          const pillW = Math.min(midW - 4, Math.max(noteUv?.w ?? 0, fingerUv?.w ?? 0) + 6);
           const pillH = Math.min(
             availH - 2,
-            canStack ? Math.min(availH - 2, (noteUv!.h * 0.82) + (fingerUv!.h * 0.82) + 4) : (Math.max(noteUv?.h ?? 0, fingerUv?.h ?? 0) * 0.86 + 4),
+            canStack ? Math.min(availH - 2, noteUv!.h * 0.72 + fingerUv!.h * 0.72 + 4) : Math.max(noteUv?.h ?? 0, fingerUv?.h ?? 0) * 0.76 + 4,
           );
           const pillX = (mLx + mRx) * 0.5 - pillW * 0.5;
           const pillY = midY - pillH * 0.5;
-          // Luminous border & dark translucent indigo glass pill
-          this.pushSolid(pillX - 1, pillY - 1, pillW + 2, pillH + 2, 0.65, 0.78, 1.0, 0.45 * horizonAlpha);
-          this.pushSolid(pillX, pillY, pillW, pillH, 0.03, 0.05, 0.16, 0.88 * horizonAlpha);
+          this.pushRoundedRect(pillX, pillY, pillW, pillH, 5, 0.25, 0.03, 0.05, 0.16, 0.88 * horizonAlpha);
           badges.push({ cx: (mLx + mRx) * 0.5, cy: midY, w: pillW, h: pillH, noteUv, fingerUv });
         }
       }
     }
 
-    // Smooth atmospheric mist fade at the top horizon edge
+    // Smooth atmospheric horizon fade + Hit-line glow + Desktop Crimson Piano Felt Rail
     this.pushGrad(0, 0, widthCss, 54, 0.02, 0.03, 0.095, 0.76, -1.2);
+    this.pushSolid(originX, hitY - 4, usableW, 4, 0.52, 0.09, 0.12, 0.92); // Crimson Felt Rail
+    this.pushSolid(0, hitY - 5, widthCss, 8, 0.22, 0.68, 1.0, 0.18);
+    this.pushSolid(0, hitY - 2, widthCss, 2.5, 0.36, 0.84, 1.0, 0.92);
 
-    // Sparkle/Stardust radial particles rising from hit keys
     for (const s of this.sparks) {
       if (!s.active) continue;
       const alpha = Math.max(0, Math.min(1, s.life / s.maxLife));
       this.pushGlow(s.x, s.y, s.size, s.size, s.r, s.g, s.b, 0.92 * alpha, 2.4);
     }
 
-    // Judgement golden orbital halo behind Perfect/Great/Good text
+    // Tier-tinted Judgement Halo
+    const judgeTierColor = (txt: string): [number, number, number] => {
+      if (txt === "Miss") return [0.97, 0.44, 0.44];
+      if (txt === "Great") return [0.22, 0.74, 0.97];
+      if (txt === "Good") return [0.29, 0.87, 0.50];
+      return [0.99, 0.88, 0.28];
+    };
     if (state.judgementAlpha > 0.02 && state.judgementText) {
-      this.pushGlow(centerX, hitY - 56, 78, 34, 0.99, 0.84, 0.25, 0.40 * state.judgementAlpha, 2.2);
+      const [jr, jg, jb] = judgeTierColor(state.judgementText);
+      this.pushGlow(centerX, hitY - 56, 82, 34, jr, jg, jb, 0.40 * state.judgementAlpha, 2.2);
     }
 
-    // 5. Sculpted 3D Piano Keyboard (White keys first, then shadow band, then Black keys)
+    // 5. Sculpted 3D Piano Keyboard
     const pulse = 0.72 + 0.28 * (0.5 + 0.5 * Math.sin(nowSec * 7.5));
     for (const kr of this.keyRects) {
       if (kr.isBlack) continue;
@@ -843,14 +963,12 @@ export class TwilightWebGl2Renderer {
         this.pushSolid(kr.x1, kr.y1, w, 5, 0.02, 0.03, 0.08, 0.65);
       }
 
-      // Ivory key face + subtle vertical depth shading
       this.pushSolid(kr.x1, kr.y1 + dip, Math.max(2, w - 1), h - dip, depressed ? 0.74 : 0.97, depressed ? 0.80 : 0.98, depressed ? 0.92 : 1.0, 1);
       if (!depressed) {
-        this.pushGrad(kr.x1, kr.y1, Math.max(2, w - 1), h * 0.42, 0.12, 0.14, 0.26, 0.13, -1.2);
+        this.pushGrad(kr.x1, kr.y1, Math.max(2, w - 1), h * 0.42, 0.12, 0.14, 0.26, 0.12, -1.2);
         this.pushGrad(kr.x1, kr.y2 - h * 0.14, Math.max(2, w - 1), h * 0.14, 0.08, 0.10, 0.22, 0.10, 1.2);
       }
 
-      // Stage spotlight neon reflection + white hit rim when struck
       if (depressed || flash > 0.04) {
         const strength = Math.max(depressed ? 0.78 : 0, flash);
         const isRight = activeHand ? activeHand === "R" : (this.impactFlash[kr.midi]! > 0.05 ? this.impactIsRight[kr.midi] === 1 : kr.midi >= 60);
@@ -866,23 +984,20 @@ export class TwilightWebGl2Renderer {
         this.pushGlow(kr.x1 + w * 0.5, kr.y1 + 6, 4.5, 4.5, 0.45, 0.90, 1.0, 0.95, 1.4);
       }
 
-      // Crisp 1px separator
       this.pushSolid(kr.x2 - 1, kr.y1, 1, h, 0.52, 0.58, 0.70, 0.52);
 
       // Middle C4 sky-blue rounded pill badge
       if (kr.midi === 60 && state.showKeyLabels && w >= 12) {
-        const pillW = Math.max(12, w - 5);
+        const pillW = Math.max(12, w - 6);
         const pillH = 20;
         const px = kr.x1 + (w - pillW) * 0.5;
         const py = kr.y2 - pillH - 4;
-        this.pushSolid(px, py, pillW, pillH, 0.055, 0.647, 0.914, 0.96, 0.2);
+        this.pushRoundedRect(px, py, pillW, pillH, 5, 0.35, 0.055, 0.647, 0.914, 0.96);
       }
     }
 
-    // Soft shadow lip under hit line
     this.pushGrad(originX, hitY, usableW, 8, 0.02, 0.03, 0.08, 0.30, -1.3);
 
-    // Sculpted 3D Black keys
     for (const kr of this.keyRects) {
       if (!kr.isBlack) continue;
       const activeHand = state.activePlaybackKeys.get(kr.midi);
@@ -895,9 +1010,7 @@ export class TwilightWebGl2Renderer {
       const h = kr.y2 - kr.y1;
       const dip = depressed ? 2.0 : 0;
 
-      // Dark drop shadow under sculpted black key
       this.pushSolid(kr.x1 + 1, kr.y1 + 3, w, h, 0.01, 0.02, 0.06, 0.55);
-      // Slate rim + glossy dark interior
       this.pushSolid(kr.x1, kr.y1 + dip, w, h, 0.20, 0.25, 0.35, 1);
       this.pushSolid(kr.x1 + 1.5, kr.y1 + dip + 1, Math.max(2, w - 3), h - 3, 0.065, 0.085, 0.145, 1, 0.25);
       if (!depressed) {
@@ -920,13 +1033,13 @@ export class TwilightWebGl2Renderer {
 
     this.flushBatch(this.whiteTex, widthCss, heightCss);
 
-    // 6. Batch 2: Atlas A (Note Names on Falling Pills + Horizon C markers + Keyboard Labels)
+    // 6. Batch 2: Atlas A (Crisp un-stroked Note Names + Horizon C + Keyboard Labels)
     if (this.atlases) {
       for (const b of badges) {
         if (!b.noteUv) continue;
         const canStack = Boolean(b.fingerUv && b.h >= 24 && b.w >= 14);
         const canPair = Boolean(!canStack && b.fingerUv && b.h >= 13 && b.w >= 26);
-        const scale = Math.min(0.95, (b.w - 3) / b.noteUv.w, (canStack ? (b.h - 4) * 0.5 : b.h - 3) / b.noteUv.h);
+        const scale = Math.min(0.75, (b.w - 4) / b.noteUv.w, (canStack ? (b.h - 4) * 0.5 : b.h - 3) / b.noteUv.h);
         const sw = b.noteUv.w * scale;
         const sh = b.noteUv.h * scale;
         const dx = canPair ? b.cx - sw * 0.5 - 5 : b.cx - sw * 0.5;
@@ -934,61 +1047,61 @@ export class TwilightWebGl2Renderer {
         this.pushSprite(dx, dy, sw, sh, b.noteUv, 1, 1, 1, 1);
       }
 
-      // Subtle horizon C3/C4/C5 reference markers
       for (const hc of topCBadges) {
-        const sw = hc.uv.w * 0.68;
-        const sh = hc.uv.h * 0.68;
+        const sw = hc.uv.w * 0.58;
+        const sh = hc.uv.h * 0.58;
         this.pushSprite(hc.x - sw * 0.5, 42, sw, sh, hc.uv, 0.76, 0.86, 1.0, 0.45);
       }
 
-      // White & black piano key labels
       if (state.showKeyLabels) {
         for (const kr of this.keyRects) {
           if (kr.isBlack) {
             const w = kr.x2 - kr.x1;
             if (w < 13) continue;
-            const label = formatMidiNoteName(kr.midi, false, state.noteLang, false);
+            const label = formatMidiNoteName(kr.midi, state.usesFlats, state.noteLang, false);
             const uv = this.atlases.noteUvs[label];
             if (!uv) continue;
-            const s = Math.min(0.56, (w - 3) / uv.w);
+            const s = Math.min(0.48, (w - 3) / uv.w);
             const sw = uv.w * s;
             const sh = uv.h * s;
-            this.pushSprite((kr.x1 + kr.x2 - sw) * 0.5, kr.y2 - sh - 5, sw, sh, uv, 0.72, 0.78, 0.90, 0.78);
+            this.pushSprite((kr.x1 + kr.x2 - sw) * 0.5, kr.y2 - sh - 5, sw, sh, uv, 0.78, 0.84, 0.94, 0.84);
             continue;
           }
 
           const w = kr.x2 - kr.x1;
-          if (w < 12) continue;
           const isC = kr.midi % 12 === 0;
+          // In dense 88-key mode (whiteW < 18px), render crisp C1..C8 labels only so white keys stay clean
+          if (!isC && w < 18) continue;
+          if (w < 11) continue;
           const label = formatMidiNoteName(kr.midi, false, state.noteLang, isC);
           const uv = this.atlases.noteUvs[label];
           if (!uv) continue;
-          const s = Math.min(isC ? 0.78 : 0.68, (w - 4) / uv.w);
+          const s = Math.min(isC ? 0.62 : 0.52, (w - 4) / uv.w);
           const sw = uv.w * s;
           const sh = uv.h * s;
           const isC4 = kr.midi === 60;
           this.pushSprite(
             (kr.x1 + kr.x2 - sw) * 0.5,
-            kr.y2 - sh - (isC4 ? 5 : 4),
+            kr.y2 - sh - (isC4 ? 6 : 5),
             sw,
             sh,
             uv,
-            isC4 ? 1.0 : (isC ? 0.06 : 0.35),
+            isC4 ? 1.0 : (isC ? 0.08 : 0.36),
             isC4 ? 1.0 : (isC ? 0.14 : 0.42),
-            isC4 ? 1.0 : (isC ? 0.32 : 0.54),
-            0.95,
+            isC4 ? 1.0 : (isC ? 0.28 : 0.54),
+            0.94,
           );
         }
       }
       this.flushBatch(this.noteTex, widthCss, heightCss);
 
-      // 7. Batch 3: Atlas B (Warm Gold #FDE047 Finger Digits + Judgement sprite)
+      // 7. Batch 3: Atlas B (Warm Gold #FDE047 Finger Digits + Aligned Tier-Tinted Judgement)
       for (const b of badges) {
         if (!b.fingerUv) continue;
         const canStack = Boolean(b.noteUv && b.h >= 24 && b.w >= 14);
         const canPair = Boolean(!canStack && b.noteUv && b.h >= 13 && b.w >= 26);
         if (b.noteUv && !canStack && !canPair) continue;
-        const scale = Math.min(0.95, (b.w - 3) / b.fingerUv.w, (canStack ? (b.h - 4) * 0.48 : b.h - 3) / b.fingerUv.h);
+        const scale = Math.min(0.68, (b.w - 4) / b.fingerUv.w, (canStack ? (b.h - 4) * 0.48 : b.h - 3) / b.fingerUv.h);
         const sw = b.fingerUv.w * scale;
         const sh = b.fingerUv.h * scale;
         const dx = canPair ? b.cx + 6 : b.cx - sw * 0.5;
@@ -1000,9 +1113,10 @@ export class TwilightWebGl2Renderer {
       if (state.judgementAlpha > 0.02 && state.judgementText) {
         const jUv = this.atlases.fingerUvs[state.judgementText];
         if (jUv) {
-          const sw = jUv.w * 1.45;
-          const sh = jUv.h * 1.45;
-          this.pushSprite(centerX - sw * 0.5, hitY - 68, sw, sh, jUv, 0.99, 0.89, 0.32, state.judgementAlpha);
+          const sw = jUv.w * 1.15;
+          const sh = jUv.h * 1.15;
+          const [jr, jg, jb] = judgeTierColor(state.judgementText);
+          this.pushSprite(centerX - sw * 0.5, hitY - 56 - sh * 0.5, sw, sh, jUv, jr, jg, jb, state.judgementAlpha);
         }
       }
 

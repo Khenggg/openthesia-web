@@ -104,8 +104,10 @@ export class MidiInputManager {
     const clampedTimeMs = Math.min(now, Math.max(now - 120, rawTs + (this.hasEma ? this.emaOffsetMs : 0)));
 
     if (status === 0x90 && d2 > 0) {
+      if (d1 < 21 || d1 > 108) return;
       this.onNoteOn?.(d1, d2, clampedTimeMs);
     } else if (status === 0x80 || (status === 0x90 && d2 === 0)) {
+      if (d1 < 21 || d1 > 108) return;
       this.onNoteOff?.(d1, clampedTimeMs);
     } else if (status === 0xb0 && d1 === 64) {
       this.onSustainPedal?.(d2 >= 64);

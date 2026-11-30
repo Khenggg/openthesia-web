@@ -13,3 +13,12 @@
 
 /sw.js
   Cache-Control: no-cache, no-store, must-revalidate
+
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/lessons/*
+  Cache-Control: no-cache
+
+/worklets/*
+  Cache-Control: no-cache

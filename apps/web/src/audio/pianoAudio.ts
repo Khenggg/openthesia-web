@@ -20,10 +20,14 @@ export class PianoAudioEngine {
   private ackResolve: ((msg: { ok: boolean }) => void) | null = null;
   private ready = false;
   private userMuted = false;
+  private sustainDown = false;
   private masterGain: GainNode | null = null;
   private masterVolume = 0.85;
+  private activeInitPromise: Promise<void> | null = null;
+  private activeInitMic = false;
 
   onAudioSuspendedWhilePlaying: (() => void) | null = null;
+  onAudioResumed: (() => void) | null = null;
   onMicNote: ((type: "on" | "off", midi: number) => void) | null = null;
 
   get isReady(): boolean {
@@ -55,12 +59,14 @@ export class PianoAudioEngine {
    */
   getHeardAudioSeconds(): number {
     if (!this.ctx) return 0;
+    if (this.ctx.state !== "running") {
+      return this.ctx.currentTime;
+    }
     const ua = navigator.userAgent;
     const isOldSafariOrFirefox = /Firefox|FxiOS/.test(ua);
     if (!isOldSafariOrFirefox && typeof this.ctx.getOutputTimestamp === "function") {
       const ts = this.ctx.getOutputTimestamp();
       if (ts.contextTime && ts.performanceTime && ts.contextTime > 0 && ts.performanceTime > 0) {
-        // getOutputTimestamp().contextTime already reflects hardware output delay
         return ts.contextTime + Math.max(0, (performance.now() - ts.performanceTime) / 1000);
       }
     }
@@ -68,11 +74,27 @@ export class PianoAudioEngine {
   }
 
   async init(sf2Url = "/soundfonts/piano-default.sf2", micMode = false): Promise<void> {
+    if (this.activeInitPromise) {
+      if (this.activeInitMic === micMode) {
+        return await this.activeInitPromise;
+      }
+      await this.activeInitPromise.catch(() => undefined);
+    }
+
+    this.activeInitMic = micMode;
+    this.activeInitPromise = this.performInit(sf2Url, micMode);
+    try {
+      await this.activeInitPromise;
+    } finally {
+      this.activeInitPromise = null;
+    }
+  }
+
+  private async performInit(sf2Url: string, micMode: boolean): Promise<void> {
     if (this.ctx) {
       await this.dispose();
     }
 
-    // Set iOS 17+ AudioSession type before creating AudioContext
     const navWithSession = navigator as Navigator & { audioSession?: { type: string } };
     if (navWithSession.audioSession) {
       navWithSession.audioSession.type = micMode ? "play-and-record" : "playback";
@@ -116,12 +138,7 @@ export class PianoAudioEngine {
       this.worklet!.port.onmessage = (ev) => {
         const d = ev.data as { type: string; ok?: boolean; midi?: number };
         if (d.type === "wasm_ready") resolve(Boolean(d.ok));
-        if (d.type === "sf2_ack" && this.ackResolve) {
-          const r = this.ackResolve;
-          this.ackResolve = null;
-          r({ ok: Boolean(d.ok) });
-        }
-        if (d.type === "sf2_ready" && this.ackResolve) {
+        if ((d.type === "sf2_ack" || d.type === "sf2_ready") && this.ackResolve) {
           const r = this.ackResolve;
           this.ackResolve = null;
           r({ ok: Boolean(d.ok) });
@@ -132,7 +149,6 @@ export class PianoAudioEngine {
     const okWasm = await wasmReady;
     if (!okWasm) throw new Error("Failed to initialize WASM DSP inside AudioWorklet");
 
-    // Stream SoundFont in 2 MB Transferable chunks with 1-in-flight ACK (prevents 2x RAM spike)
     await this.sendAck({ type: "sf2_begin", totalLength: sf2Buf.byteLength });
     const CHUNK_BYTES = 2 * 1024 * 1024;
     for (let off = 0; off < sf2Buf.byteLength; off += CHUNK_BYTES) {
@@ -141,6 +157,13 @@ export class PianoAudioEngine {
     }
     const fin = await this.sendAck({ type: "sf2_finalize" });
     this.ready = fin.ok;
+
+    if (this.ready) {
+      this.worklet.port.postMessage({ type: "set_user_mute", muted: this.userMuted });
+      if (this.sustainDown) {
+        this.worklet.port.postMessage({ type: "cc", channel: 0, cc: 64, val: 127, tag: 0 });
+      }
+    }
 
     if (micMode && this.micStream) {
       await this.ctx.audioWorklet.addModule("/worklets/mic-pitch-processor.js");
@@ -182,7 +205,10 @@ export class PianoAudioEngine {
 
   async ensureUnlocked(): Promise<boolean> {
     if (!this.ctx) return false;
-    if (this.ctx.state === "running") return true;
+    if (this.ctx.state === "running") {
+      this.onAudioResumed?.();
+      return true;
+    }
     try {
       await this.ctx.resume();
     } catch {
@@ -192,6 +218,7 @@ export class PianoAudioEngine {
       this.onAudioSuspendedWhilePlaying?.();
       return false;
     }
+    this.onAudioResumed?.();
     return true;
   }
 
@@ -209,7 +236,19 @@ export class PianoAudioEngine {
 
   noteOnUser(key: number, velocity: number): void {
     if (this.ctx && this.ctx.state !== "running") {
-      this.onAudioSuspendedWhilePlaying?.();
+      void this.ctx.resume().then(() => {
+        if (this.ctx?.state === "running") {
+          this.onAudioResumed?.();
+          if (this.ready && !this.userMuted) {
+            this.worklet?.port.postMessage({ type: "note_on", channel: 0, key, velocity, tag: 0 });
+          }
+        } else {
+          this.onAudioSuspendedWhilePlaying?.();
+        }
+      }).catch(() => {
+        this.onAudioSuspendedWhilePlaying?.();
+      });
+      return;
     }
     if (!this.ready || this.userMuted) return;
     this.worklet?.port.postMessage({ type: "note_on", channel: 0, key, velocity, tag: 0 });
@@ -221,6 +260,7 @@ export class PianoAudioEngine {
   }
 
   ccUser(cc: number, val: number): void {
+    if (cc === 64) this.sustainDown = val >= 64;
     if (!this.ready) return;
     this.worklet?.port.postMessage({ type: "cc", channel: 0, cc, val, tag: 0 });
   }
@@ -245,12 +285,18 @@ export class PianoAudioEngine {
 
   async dispose(): Promise<void> {
     this.ready = false;
+    if (this.ackResolve) {
+      const r = this.ackResolve;
+      this.ackResolve = null;
+      r({ ok: false });
+    }
     try {
       this.allNotesOff();
       this.micWorklet?.disconnect();
       this.micSource?.disconnect();
       this.micStream?.getTracks().forEach((t) => t.stop());
       this.worklet?.disconnect();
+      this.masterGain?.disconnect();
       if (this.ctx && this.ctx.state !== "closed") {
         await this.ctx.close();
       }
@@ -261,6 +307,7 @@ export class PianoAudioEngine {
       this.micSource = null;
       this.micStream = null;
       this.worklet = null;
+      this.masterGain = null;
       this.ctx = null;
     }
   }

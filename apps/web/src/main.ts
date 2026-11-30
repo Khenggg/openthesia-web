@@ -4,9 +4,11 @@ import App from "./App.svelte";
 
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {
+    const hadController = Boolean(navigator.serviceWorker.controller);
     let refreshing = false;
     navigator.serviceWorker.addEventListener("controllerchange", () => {
-      if (refreshing) return;
+      // Never force-reload first-time visitors; only reload returning sessions upgrading SW
+      if (!hadController || refreshing) return;
       refreshing = true;
       window.location.reload();
     });

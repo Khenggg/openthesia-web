@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { LocalPracticeStats, SessionUser } from "../api/client";
   import { playUiClick } from "../audio/uiSfx";
+  import Icon from "./Icon.svelte";
 
   interface Props {
     doneCourseCount: number;
@@ -8,6 +9,7 @@
     user: SessionUser | null;
     googleEnabled: boolean;
     midiDevicesText: string;
+    isMidiConnected: boolean;
     onOpenBrowser: () => void;
     onOpenCourse: () => void;
     onOpenDailyDrills: () => void;
@@ -23,6 +25,7 @@
     user,
     googleEnabled,
     midiDevicesText,
+    isMidiConnected,
     onOpenBrowser,
     onOpenCourse,
     onOpenDailyDrills,
@@ -36,109 +39,90 @@
     playUiClick();
     fn();
   }
+
+  const showSeparateLeaderboardBtn = $derived(Boolean(user || googleEnabled));
 </script>
 
-<div class="screen-overlay home-screen">
-  <div class="home-backdrop-vignette"></div>
+<div class="twilight-backdrop home-screen">
+  <!-- Subtle top-right MIDI connection status pill (does not crowd title & logo) -->
+  <div
+    class="home-midi-chip"
+    style="border-color:{isMidiConnected ? 'rgba(34,197,94,0.55)' : 'rgba(245,158,11,0.45)'}"
+  >
+    <span class="midi-dot" class:connected={isMidiConnected}></span>
+    <span>{midiDevicesText}</span>
+  </div>
 
   <div class="home-shell">
-    <!-- Top Header -->
     <header class="home-header">
       <h1 class="home-wordmark">OPENTHESIA</h1>
       <p class="home-subtitle">SÂN KHẤU HỌC PIANO TƯƠNG TÁC</p>
-      <div class="home-midi-chip">
-        <span class="midi-dot"></span>
-        <span>{midiDevicesText}</span>
-      </div>
     </header>
 
-    <!-- Center Concert Logo -->
     <div class="home-logo-wrap">
       <div class="home-logo-halo"></div>
       <img src="/assets/logoimg.png" alt="Openthesia Logo" class="home-logo-img" />
     </div>
 
-    <!-- 2-Column 6 Action Cards Grid (Desktop HomeWindow.cs 1:1) -->
     <div class="home-grid">
-      <button
-        class="home-card"
-        style="--card-accent: #22C55E;"
-        onclick={() => clickThen(onOpenBrowser)}
-      >
+      <button type="button" class="home-card" style="--card-accent: #22C55E;" onclick={() => clickThen(onOpenBrowser)}>
         <span class="card-stripe"></span>
-        <span class="card-icon">🎵</span>
+        <span class="card-icon"><Icon name="music" size={18} /></span>
         <span class="card-text">
           <span class="card-title">MỞ BÀI NHẠC MIDI</span>
           <span class="card-sub">Phát &amp; luyện bài hát tự chọn</span>
         </span>
       </button>
 
-      <button
-        class="home-card"
-        style="--card-accent: #2DD4BF;"
-        onclick={() => clickThen(onOpenCourse)}
-      >
+      <button type="button" class="home-card" style="--card-accent: #2DD4BF;" onclick={() => clickThen(onOpenCourse)}>
         <span class="card-stripe"></span>
-        <span class="card-icon">🎓</span>
+        <span class="card-icon"><Icon name="graduation" size={19} /></span>
         <span class="card-text">
           <span class="card-title">KHÓA HỌC ({doneCourseCount}/100)</span>
           <span class="card-sub">Lộ trình chuẩn từ Ngày 0 → Grade 1</span>
         </span>
       </button>
 
-      <button
-        class="home-card"
-        style="--card-accent: #8B5CF6;"
-        onclick={() => clickThen(onOpenDailyDrills)}
-      >
+      <button type="button" class="home-card" style="--card-accent: #A78BFA;" onclick={() => clickThen(onOpenDailyDrills)}>
         <span class="card-stripe"></span>
-        <span class="card-icon">🏋</span>
+        <span class="card-icon"><Icon name="dumbbell" size={18} /></span>
         <span class="card-text">
           <span class="card-title">LUYỆN NGÓN MỖI NGÀY</span>
           <span class="card-sub">Hanon, Gam, Hợp âm &amp; Rèn phản xạ</span>
         </span>
       </button>
 
-      <button
-        class="home-card"
-        style="--card-accent: #38BDF8;"
-        onclick={() => clickThen(onOpenFreePlay)}
-      >
+      <button type="button" class="home-card" style="--card-accent: #38BDF8;" onclick={() => clickThen(onOpenFreePlay)}>
         <span class="card-stripe"></span>
-        <span class="card-icon">🎹</span>
+        <span class="card-icon"><Icon name="piano" size={18} /></span>
         <span class="card-text">
           <span class="card-title">CHƠI TỰ DO</span>
           <span class="card-sub">Sân khấu 3D biểu diễn &amp; Luyện tai</span>
         </span>
       </button>
 
-      <button
-        class="home-card home-card-compact"
-        style="--card-accent: #8FAEFB;"
-        onclick={() => clickThen(onOpenSettings)}
-      >
+      <button type="button" class="home-card home-card-compact" style="--card-accent: #8FAEFB;" onclick={() => clickThen(onOpenSettings)}>
         <span class="card-stripe"></span>
-        <span class="card-icon">⚙</span>
+        <span class="card-icon"><Icon name="gear" size={17} /></span>
         <span class="card-text">
           <span class="card-title">CÀI ĐẶT</span>
         </span>
       </button>
 
       {#if user}
-        <div class="home-card home-card-compact home-card-account" style="--card-accent: #22C55E;">
+        <div class="home-card home-card-compact" style="--card-accent: #22C55E;">
           <span class="card-stripe"></span>
-          <span class="card-icon">🏅</span>
+          <span class="card-icon"><Icon name="medal" size={17} /></span>
           <span class="card-text">
             <span class="card-title">{user.displayName}</span>
             <span class="card-sub-inline">
-              <button class="inline-link" onclick={() => clickThen(onOpenLeaderboard)}>BXH Ranked</button>
+              <button type="button" class="inline-link" onclick={() => clickThen(onOpenLeaderboard)}>BXH Ranked</button>
               ·
-              <button class="inline-link danger" onclick={() => clickThen(onLogout)}>Đăng xuất</button>
+              <button type="button" class="inline-link danger" onclick={() => clickThen(onLogout)}>Đăng xuất</button>
             </span>
           </span>
         </div>
       {:else if googleEnabled}
-        <!-- Anchor redirect satisfies strict CSP form-action 'self' -->
         <a
           class="home-card home-card-compact"
           style="--card-accent: #F59E0B;"
@@ -146,19 +130,15 @@
           onclick={() => playUiClick()}
         >
           <span class="card-stripe"></span>
-          <span class="card-icon">🏆</span>
+          <span class="card-icon"><Icon name="trophy" size={17} /></span>
           <span class="card-text">
             <span class="card-title">ĐĂNG NHẬP GOOGLE</span>
           </span>
         </a>
       {:else}
-        <button
-          class="home-card home-card-compact"
-          style="--card-accent: #F59E0B;"
-          onclick={() => clickThen(onOpenLeaderboard)}
-        >
+        <button type="button" class="home-card home-card-compact" style="--card-accent: #F59E0B;" onclick={() => clickThen(onOpenLeaderboard)}>
           <span class="card-stripe"></span>
-          <span class="card-icon">🏅</span>
+          <span class="card-icon"><Icon name="medal" size={17} /></span>
           <span class="card-text">
             <span class="card-title">BẢNG XẾP HẠNG</span>
           </span>
@@ -166,19 +146,23 @@
       {/if}
     </div>
 
-    <!-- Bottom THÀNH TÍCH LUYỆN TẬP Glass Card (Desktop 1:1) -->
     <section class="stats-banner">
       <div class="stats-top-accent"></div>
       <div class="stats-header-row">
-        <span class="stats-title">🏆 THÀNH TÍCH LUYỆN TẬP</span>
-        <button class="stats-bxh-btn" onclick={() => clickThen(onOpenLeaderboard)}>
-          🏅 Bảng xếp hạng
-        </button>
+        <span class="stats-title">
+          <Icon name="trophy" size={15} />
+          THÀNH TÍCH LUYỆN TẬP
+        </span>
+        {#if showSeparateLeaderboardBtn}
+          <button type="button" class="stats-bxh-btn" onclick={() => clickThen(onOpenLeaderboard)}>
+            <Icon name="medal" size={13} /> Bảng xếp hạng
+          </button>
+        {/if}
       </div>
       <div class="stats-metrics">
         <div>
           <span class="m-lbl">Chuỗi ngày:</span>
-          <span class="m-val" style="color:{stats.currentStreakDays > 0 ? '#F59E0B' : '#CBD5E1'}">
+          <span class="m-val" style="color:{stats.currentStreakDays > 0 ? '#FBBF24' : '#CBD5E1'}">
             {stats.currentStreakDays} ngày
           </span>
         </div>
@@ -187,14 +171,14 @@
           <span class="m-val" style="color:#38BDF8">{stats.todayMinutes.toFixed(1)} phút</span>
         </div>
         <div>
-          <span class="m-lbl">Bài đã tập:</span>
-          <span class="m-val" style="color:{stats.completedDrillsToday >= 3 ? '#22C55E' : '#8B5CF6'}">
+          <span class="m-lbl">Bài hoàn thành:</span>
+          <span class="m-val" style="color:{stats.completedDrillsToday >= 3 ? '#4ADE80' : '#C4B5FD'}">
             {stats.completedDrillsToday}
           </span>
         </div>
         <div>
           <span class="m-lbl">Combo tối đa:</span>
-          <span class="m-val" style="color:#22C55E">{stats.bestComboAllTime}</span>
+          <span class="m-val" style="color:#4ADE80">{stats.bestComboAllTime}</span>
         </div>
         <div>
           <span class="m-lbl">Tổng nốt:</span>
@@ -212,27 +196,46 @@
 
 <style>
   .home-screen {
-    position: fixed;
-    inset: 0;
-    z-index: 30;
-    background: url("/assets/stage_concert_hall.webp") center/cover no-repeat;
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: center;
     overflow-y: auto;
     padding: 20px 16px;
   }
 
-  .home-backdrop-vignette {
+  .home-midi-chip {
     position: fixed;
-    inset: 0;
-    background: radial-gradient(circle at 50% 38%, rgba(10, 16, 44, 0.42) 0%, rgba(5, 8, 24, 0.84) 72%, rgba(4, 6, 18, 0.94) 100%);
-    pointer-events: none;
+    top: 14px;
+    right: 16px;
+    z-index: 5;
+    padding: 5px 12px;
+    border-radius: 999px;
+    background: rgba(10, 15, 38, 0.82);
+    backdrop-filter: blur(10px);
+    border: 1px solid;
+    font-size: 11px;
+    color: #e2e8f0;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .midi-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #f59e0b;
+    box-shadow: 0 0 8px rgba(245, 158, 11, 0.8);
+  }
+  .midi-dot.connected {
+    background: #22c55e;
+    box-shadow: 0 0 8px rgba(34, 197, 94, 0.9);
   }
 
   .home-shell {
     position: relative;
     z-index: 2;
+    margin: auto 0;
     width: min(920px, 100%);
     display: flex;
     flex-direction: column;
@@ -249,46 +252,25 @@
   }
 
   .home-wordmark {
-    font-size: clamp(32px, 5vw, 52px);
-    font-weight: 900;
-    letter-spacing: 0.14em;
+    font-size: clamp(32px, 5vw, 50px);
+    font-weight: 700;
+    letter-spacing: 0.16em;
     color: #f8fafc;
-    text-shadow: 0 0 28px rgba(56, 189, 248, 0.45), 2px 3px 0 rgba(37, 99, 235, 0.35);
-    line-height: 1.05;
+    text-shadow: 0 0 26px rgba(56, 189, 248, 0.55);
+    line-height: 1.08;
   }
 
   .home-subtitle {
     font-size: 13px;
-    font-weight: 700;
-    letter-spacing: 0.18em;
-    color: rgba(194, 214, 255, 0.84);
-  }
-
-  .home-midi-chip {
-    margin-top: 4px;
-    padding: 4px 12px;
-    border-radius: 999px;
-    background: rgba(10, 15, 38, 0.72);
-    border: 1px solid rgba(109, 116, 200, 0.38);
-    font-size: 11px;
-    color: #cbd5e1;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .midi-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: #38bdf8;
-    box-shadow: 0 0 8px #38bdf8;
+    font-weight: 600;
+    letter-spacing: 0.20em;
+    color: rgba(194, 214, 255, 0.86);
   }
 
   .home-logo-wrap {
     position: relative;
-    width: 118px;
-    height: 118px;
+    width: 116px;
+    height: 116px;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -296,7 +278,7 @@
 
   .home-logo-halo {
     position: absolute;
-    inset: -12px;
+    inset: -14px;
     border-radius: 50%;
     background: radial-gradient(circle, rgba(56, 189, 248, 0.28) 0%, rgba(139, 92, 246, 0.16) 52%, transparent 74%);
     filter: blur(8px);
@@ -304,8 +286,8 @@
 
   .home-logo-img {
     position: relative;
-    width: 106px;
-    height: 106px;
+    width: 104px;
+    height: 104px;
     object-fit: contain;
     filter: drop-shadow(0 6px 18px rgba(56, 189, 248, 0.35));
   }
@@ -320,6 +302,14 @@
   @media (max-width: 600px) {
     .home-grid {
       grid-template-columns: 1fr;
+    }
+    .home-midi-chip {
+      position: static;
+      margin-bottom: 6px;
+    }
+    .home-screen {
+      flex-direction: column;
+      align-items: center;
     }
   }
 
@@ -373,13 +363,11 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    font-size: 18px;
   }
 
   .home-card-compact .card-icon {
     width: 30px;
     height: 30px;
-    font-size: 15px;
   }
 
   .card-text {
@@ -463,6 +451,9 @@
     font-weight: 800;
     color: #facc15;
     letter-spacing: 0.03em;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
   }
 
   .stats-bxh-btn {

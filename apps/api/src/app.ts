@@ -100,9 +100,27 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
     if (idx <= 0) continue;
     const k = part.slice(0, idx).trim();
     const v = part.slice(idx + 1).trim();
-    map[k] = decodeURIComponent(v);
+    try {
+      map[k] = decodeURIComponent(v);
+    } catch {
+      map[k] = v;
+    }
   }
   return map;
+}
+
+async function readJsonBody<T>(c: Context): Promise<T | null> {
+  try {
+    return (await c.req.json()) as T;
+  } catch {
+    return null;
+  }
+}
+
+function buildSessionHintCookie(c: Context, active: boolean, maxAgeSec = REFRESH_TTL_SEC): string {
+  const https = isHttpsRequest(c);
+  const secureFlag = https ? " Secure;" : "";
+  return `ot_has_session=${active ? "1" : ""}; Path=/;${secureFlag} SameSite=Lax; Max-Age=${active ? maxAgeSec : 0}`;
 }
 
 function getClientIp(c: Context): string {
@@ -401,6 +419,7 @@ export function createApp(getDeps: (c: Context) => ApiDeps): Hono {
     metrics.authLoginsTotal++;
     c.header("Set-Cookie", clearTxCookie);
     c.header("Set-Cookie", buildRefreshCookie(c, rawRefresh, REFRESH_TTL_SEC), { append: true });
+    c.header("Set-Cookie", buildSessionHintCookie(c, true, REFRESH_TTL_SEC), { append: true });
     return c.redirect("/?auth=ok", 302);
   });
 
@@ -408,13 +427,17 @@ export function createApp(getDeps: (c: Context) => ApiDeps): Hono {
   app.post("/api/v1/auth/refresh", async (c) => {
     if (!validateCsrfPost(c)) return c.json({ error: "csrf_rejected" }, 403);
     const deps = getDeps(c);
+
+    // Check refresh cookie BEFORE burning AUTH_LIMITER quota; anonymous visits return 200 cleanly
+    const rawRefresh = readRefreshCookie(c);
+    if (!rawRefresh) {
+      return c.json({ authenticated: false, accessToken: null, expiresInSec: 0, user: null }, 200);
+    }
+
     if (deps.authLimiter) {
       const rl = await deps.authLimiter.limit({ key: `refresh:${getClientIp(c)}` });
       if (!rl.success) return c.json({ error: "rate_limited" }, 429);
     }
-
-    const rawRefresh = readRefreshCookie(c);
-    if (!rawRefresh) return c.json({ error: "no_refresh_cookie" }, 401);
 
     const nowSec = Math.floor(Date.now() / 1000);
     const presentedHash = await sha256Hex(rawRefresh);
@@ -431,11 +454,13 @@ export function createApp(getDeps: (c: Context) => ApiDeps): Hono {
 
     if (rot.status === "invalid" || rot.status === "reuse_detected" || !rot.user) {
       c.header("Set-Cookie", buildRefreshCookie(c, "", 0));
+      c.header("Set-Cookie", buildSessionHintCookie(c, false, 0), { append: true });
       return c.json({ error: rot.status === "reuse_detected" ? "session_revoked" : "unauthorized" }, 401);
     }
 
     if (rot.status === "rotated") {
       c.header("Set-Cookie", buildRefreshCookie(c, nextRaw, REFRESH_TTL_SEC));
+      c.header("Set-Cookie", buildSessionHintCookie(c, true, REFRESH_TTL_SEC), { append: true });
     }
 
     const accessToken = await signEd25519Token(
@@ -469,6 +494,7 @@ export function createApp(getDeps: (c: Context) => ApiDeps): Hono {
       await deps.authRepo.revokeByTokenHash(await sha256Hex(rawRefresh), nowSec);
     }
     c.header("Set-Cookie", buildRefreshCookie(c, "", 0));
+    c.header("Set-Cookie", buildSessionHintCookie(c, false, 0), { append: true });
     return c.json({ ok: true });
   });
 
@@ -695,8 +721,11 @@ export function createApp(getDeps: (c: Context) => ApiDeps): Hono {
     const user = await requireAccessUser(c, deps);
     if (!user) return c.json({ error: "unauthorized" }, 401);
 
-    const body = (await c.req.json()) as { lessonNumber?: number; mode?: number };
+    const body = await readJsonBody<{ lessonNumber?: number; mode?: number }>(c);
+    if (!body) return c.json({ error: "invalid_json" }, 400);
     const lessonNumber = Number(body.lessonNumber);
+    const mode = Number(body.mode ?? 1);
+    if (mode !== 0 && mode !== 1) return c.json({ error: "invalid_mode" }, 400);
     const chart = OFFICIAL_CHARTS[lessonNumber];
     if (!chart) return c.json({ error: "official_chart_not_found" }, 404);
 
@@ -794,6 +823,10 @@ export function createApp(getDeps: (c: Context) => ApiDeps): Hono {
       metrics.rankedRejectedTotal++;
       return c.json({ error: result.reason ?? "invalid_replay" }, 400);
     }
+    if (result.header.mode !== ticket.mode) {
+      metrics.rankedRejectedTotal++;
+      return c.json({ error: "mode_mismatch" }, 400);
+    }
 
     const saved = await deps.rankedRepo.consumeTicketAndSaveScore({
       nonce: ticket.nonce,
@@ -809,6 +842,18 @@ export function createApp(getDeps: (c: Context) => ApiDeps): Hono {
     if (!saved.accepted) {
       metrics.rankedRejectedTotal++;
       return c.json({ error: saved.reason ?? "ticket_reused" }, 409);
+    }
+
+    if (saved.personalBest && deps.kv) {
+      try {
+        const freshLesson = await deps.leaderboardRepo.getTopScores(ticket.lesson, 50);
+        const snapStr = await deps.kv.get("leaderboard:snapshot:v1");
+        const snap = snapStr ? (JSON.parse(snapStr) as Record<string, unknown[]>) : {};
+        snap[String(ticket.lesson)] = freshLesson;
+        await deps.kv.put("leaderboard:snapshot:v1", JSON.stringify(snap), { expirationTtl: 600 });
+      } catch {
+        // Non-fatal KV refresh
+      }
     }
 
     metrics.rankedSubmitsTotal++;
@@ -843,13 +888,22 @@ export function createApp(getDeps: (c: Context) => ApiDeps): Hono {
 
     const deps = getDeps(c);
     const cacheKey = `leaderboard:snapshot:v1`;
+    const sanitize = (rows: Array<{ displayName: string; score: number; accuracyBp: number; maxCombo: number; updatedAt?: number }>) =>
+      rows.map((r) => ({
+        displayName: r.displayName,
+        score: r.score,
+        accuracyBp: r.accuracyBp,
+        maxCombo: r.maxCombo,
+        updatedAt: r.updatedAt ?? 0,
+      }));
+
     if (deps.kv) {
       const snapStr = await deps.kv.get(cacheKey);
       if (snapStr) {
         try {
-          const snap = JSON.parse(snapStr) as Record<string, unknown[]>;
-          c.header("Cache-Control", "public, s-maxage=60, max-age=30");
-          return c.json({ lessonNumber: lesson, entries: snap[String(lesson)] ?? [] });
+          const snap = JSON.parse(snapStr) as Record<string, Array<{ displayName: string; score: number; accuracyBp: number; maxCombo: number; updatedAt?: number }>>;
+          c.header("Cache-Control", "public, s-maxage=30, max-age=15");
+          return c.json({ lessonNumber: lesson, entries: sanitize(snap[String(lesson)] ?? []) });
         } catch {
           // Fall through to DB
         }
@@ -857,8 +911,8 @@ export function createApp(getDeps: (c: Context) => ApiDeps): Hono {
     }
 
     const entries = await deps.leaderboardRepo.getTopScores(lesson, 50);
-    c.header("Cache-Control", "public, s-maxage=60, max-age=30");
-    return c.json({ lessonNumber: lesson, entries });
+    c.header("Cache-Control", "public, s-maxage=30, max-age=15");
+    return c.json({ lessonNumber: lesson, entries: sanitize(entries) });
   });
 
   return app;

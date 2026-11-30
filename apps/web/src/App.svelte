@@ -5,9 +5,11 @@
     fetchLeaderboard,
     fetchServerConfig,
     importProgressJson,
+    isLessonPassed,
     loadLocalProgressMap,
     loadPracticeStats,
     logoutSession,
+    onAuthUserSynced,
     recordPracticeSession,
     refreshSessionWithLock,
     requestRunTicket,
@@ -31,18 +33,22 @@
   } from "./engine/stageController";
   import GymView, { type LessonIndexEntry } from "./ui/GymView.svelte";
   import HomeView from "./ui/HomeView.svelte";
+  import Icon from "./ui/Icon.svelte";
   import MidiBrowserView from "./ui/MidiBrowserView.svelte";
   import SettingsView from "./ui/SettingsView.svelte";
   import StageHud from "./ui/StageHud.svelte";
+  import { cleanLessonTitle } from "./ui/viFormat";
 
   type ScreenName = "home" | "gym" | "browser" | "settings" | "stage";
 
   let canvasEl: HTMLCanvasElement;
+  let stageHudRef = $state<StageHud | null>(null);
   let audioEngine = new PianoAudioEngine();
   let midiManager = new MidiInputManager();
   let controller = new StageController(audioEngine, midiManager);
 
   let activeScreen = $state<ScreenName>("home");
+  let returnScreen = $state<"home" | "gym" | "browser">("home");
   let gymInitialTab = $state<"course" | "drills">("course");
   let ribbonOpen = $state(false);
 
@@ -52,6 +58,10 @@
     freePlayMode: false,
     mode: "WaitForNote",
     handFilter: "BothHands",
+    segmentIndex: 0,
+    segmentCount: 0,
+    segmentTitle: "",
+    segmentFocusTip: "",
     songTimeMs: 0,
     durationMs: 0,
     bpm: 60,
@@ -66,6 +76,7 @@
     greatCount: 0,
     goodCount: 0,
     missCount: 0,
+    extraPresses: 0,
     stars: 0,
     sustainPedalDown: false,
     loopEnabled: false,
@@ -102,7 +113,7 @@
   let masterVolume = $state(0.85);
   let calibrationOffsetMs = $state(0);
 
-  let midiDevicesText = $state("Chưa cắm đàn MIDI (dùng bàn phím/chạm)");
+  let midiDevicesText = $state("Chưa cắm đàn MIDI (hỗ trợ Q..P / Z..M)");
   let isMidiConnected = $state(false);
   let isIosWebNoMidi = $state(false);
   let showIosPwaHint = $state(false);
@@ -116,6 +127,7 @@
   let leaderboardEntries = $state<
     Array<{ displayName: string; score: number; accuracyBp: number; maxCombo: number }>
   >([]);
+  let leaderboardAbort: AbortController | null = null;
 
   let calibRunning = $state(false);
   let calibStep = $state(0);
@@ -124,6 +136,7 @@
   let calibTimer = 0;
 
   let midiWorker: Worker | null = null;
+  const activeKeyCodes = new Map<string, number>();
 
   $effect(() => {
     controller.stageActive = activeScreen === "stage";
@@ -162,11 +175,14 @@
       const data = (await res.json()) as CompiledLesson;
       activeIsDrill = false;
       currentLesson = data;
-      const segIdx = data.segments.length - 1;
-      controller.loadLesson(data, segIdx, listenOnly ? "Listen" : undefined);
+      const segIdx = rankedEnabled ? data.segments.length - 1 : 0;
+      controller.loadLesson(data, segIdx, listenOnly ? "Listen" : rankedEnabled ? "Rhythm" : undefined);
+      controller.setRankedLocked(rankedEnabled && !listenOnly);
       activeRunTicket = null;
       rankedResultBanner = null;
       ribbonOpen = false;
+      returnScreen = "gym";
+      gymInitialTab = "course";
       activeScreen = "stage";
       await ensureAudioInitialized(micModeActive);
       if (listenOnly) {
@@ -179,11 +195,15 @@
 
   async function launchCompiledDrill(drillLesson: CompiledLesson, listenOnly: boolean): Promise<void> {
     activeIsDrill = true;
+    rankedEnabled = false;
     currentLesson = drillLesson;
+    controller.setRankedLocked(false);
     controller.loadLesson(drillLesson, 0, listenOnly ? "Listen" : undefined);
     activeRunTicket = null;
     rankedResultBanner = null;
     ribbonOpen = false;
+    returnScreen = "gym";
+    gymInitialTab = "drills";
     activeScreen = "stage";
     await ensureAudioInitialized(micModeActive);
     if (listenOnly) {
@@ -193,6 +213,8 @@
 
   async function enterFreePlay(): Promise<void> {
     activeIsDrill = false;
+    rankedEnabled = false;
+    controller.setRankedLocked(false);
     controller.loadFreePlay();
     currentLesson = {
       lessonNumber: 0,
@@ -207,14 +229,15 @@
       segments: [],
     };
     ribbonOpen = false;
+    returnScreen = "home";
     activeScreen = "stage";
     await ensureAudioInitialized(micModeActive);
   }
 
-  function exitStageTo(dest: ScreenName): void {
+  function exitStage(dest?: ScreenName): void {
     controller.pause();
     audioEngine.allNotesOff();
-    activeScreen = dest;
+    activeScreen = dest ?? returnScreen;
   }
 
   async function togglePlay(): Promise<void> {
@@ -223,30 +246,51 @@
       controller.pause();
       return;
     }
+    const startingCleanly = hud.songTimeMs === 0 || hud.completed;
     if (
+      startingCleanly &&
+      !activeRunTicket &&
       rankedEnabled &&
       user &&
       currentLesson &&
       currentLesson.lessonNumber > 0 &&
       !micModeActive &&
-      hud.mode !== "Listen"
+      hud.mode === "Rhythm"
     ) {
-      const tk = await requestRunTicket(currentLesson.lessonNumber, hud.mode === "Rhythm" ? 1 : 0);
+      const tk = await requestRunTicket(currentLesson.lessonNumber, 1);
       if (tk.ok && tk.ticket) activeRunTicket = tk.ticket;
       else showToast(tk.error ?? "Chế độ offline");
     }
     await controller.play();
   }
 
-  function switchMode(m: PlayMode): void {
-    controller.mode = m;
-    activeRunTicket = null;
+  async function handleReplayLesson(): Promise<void> {
     controller.stop();
+    activeRunTicket = null;
+    await togglePlay();
+  }
+
+  function switchMode(m: PlayMode): void {
+    activeRunTicket = null;
+    controller.setMode(m);
   }
 
   function switchHands(h: HandFilter): void {
-    controller.handFilter = h;
-    controller.stop();
+    activeRunTicket = null;
+    controller.setHandFilter(h);
+  }
+
+  function toggleRanked(): void {
+    if (!user || !currentLesson || currentLesson.lessonNumber <= 0 || micModeActive) return;
+    rankedEnabled = !rankedEnabled;
+    activeRunTicket = null;
+    if (rankedEnabled) {
+      controller.loadLesson(currentLesson, currentLesson.segments.length - 1, "Rhythm");
+      controller.setRankedLocked(true);
+      showToast("Đã bật Ranked (Theo nhịp · 2 tay · 100% tốc độ gốc).");
+    } else {
+      controller.setRankedLocked(false);
+    }
   }
 
   function toggleNoteNames(): void {
@@ -303,6 +347,7 @@
     const next = !micModeActive;
     if (next) {
       rankedEnabled = false;
+      controller.setRankedLocked(false);
       showToast("Đang bật Mic Mode (Đơn âm Beta - chỉ dùng Casual). Nên đeo tai nghe dây!");
     }
     await ensureAudioInitialized(next);
@@ -354,10 +399,7 @@
     showCalibrationModal = false;
   }
 
-  function handleCustomMidiFile(ev: Event): void {
-    const input = ev.currentTarget as HTMLInputElement;
-    const file = input.files?.[0];
-    if (!file) return;
+  function handleCustomMidiFile(file: File): void {
     if (file.size > 2 * 1024 * 1024) {
       showToast("File MIDI vượt quá giới hạn 2 MB.");
       return;
@@ -381,12 +423,21 @@
           durationMs?: number;
           bpm?: number;
         };
-        if (!res.ok || !res.notes) {
-          showToast(res.error ?? "Không đọc được file MIDI.");
+        if (!res.ok || !res.notes || res.notes.length === 0) {
+          showToast(res.error ?? "Không tìm thấy nốt nhạc trong file MIDI.");
           return;
         }
         rankedEnabled = false;
+        controller.setRankedLocked(false);
         activeIsDrill = false;
+
+        let minMidi = 108;
+        let maxMidi = 21;
+        for (const n of res.notes) {
+          if (n.midi < minMidi) minMidi = n.midi;
+          if (n.midi > maxMidi) maxMidi = n.midi;
+        }
+
         const customLesson: CompiledLesson = {
           lessonNumber: 0,
           title: res.title || "Custom MIDI",
@@ -394,8 +445,8 @@
           keyHandLabel: "Custom MIDI",
           bpmModeLabel: `${res.bpm ?? 90} BPM`,
           rangeLabel: "Tự do",
-          minMidi: 36,
-          maxMidi: 84,
+          minMidi: Math.max(21, minMidi),
+          maxMidi: Math.min(108, maxMidi),
           chartSha256: "custom",
           segments: [
             {
@@ -418,6 +469,7 @@
         currentLesson = customLesson;
         controller.loadLesson(customLesson, 0);
         ribbonOpen = false;
+        returnScreen = "browser";
         activeScreen = "stage";
         void ensureAudioInitialized(false);
       };
@@ -433,7 +485,7 @@
     a.href = url;
     a.download = `openthesia-progress-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   function uploadProgressBackup(ev: Event): void {
@@ -460,13 +512,36 @@
 
   async function openLeaderboard(): Promise<void> {
     showLeaderboardModal = true;
+    leaderboardAbort?.abort();
+    leaderboardAbort = new AbortController();
     const lessonNum = currentLesson && currentLesson.lessonNumber > 0 ? currentLesson.lessonNumber : 1;
-    leaderboardEntries = await fetchLeaderboard(lessonNum);
+    leaderboardEntries = await fetchLeaderboard(lessonNum, leaderboardAbort.signal);
+  }
+
+  function releaseAllHeldPcKeys(): void {
+    for (const midi of activeKeyCodes.values()) {
+      controller.handleUserNoteOff(midi);
+    }
+    activeKeyCodes.clear();
   }
 
   onMount(async () => {
     localProgress = loadLocalProgressMap();
     practiceStats = loadPracticeStats();
+
+    // Handle Google OAuth query parameters cleanly
+    const params = new URLSearchParams(window.location.search);
+    const authErr = params.get("auth_error");
+    const authStatus = params.get("auth");
+    if (authErr) {
+      showToast(`Đăng nhập Google không thành công (${authErr}).`);
+    } else if (authStatus === "ok") {
+      showToast("Đăng nhập Google thành công!", 2600);
+    }
+    if (authErr || authStatus) {
+      window.history.replaceState(null, "", window.location.pathname);
+    }
+
     const ua = navigator.userAgent;
     const isIos = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
     isIosWebNoMidi = isIos && !midiManager.supported;
@@ -480,21 +555,23 @@
     };
     controller.onLessonCompleted = async (replayBytes, snap) => {
       if (snap.mode !== "Listen") {
-        playMilestoneChime();
-        practiceStats = recordPracticeSession({
-          title: currentLesson?.title ?? "Bài luyện tập",
-          durationSec: snap.durationMs / 1000,
-          notesHit: snap.perfectCount + snap.greatCount + snap.goodCount,
-          combo: snap.maxCombo,
-          score: snap.score,
-          accuracyPct: snap.accuracyPct,
-          speedScale: snap.tempoScale,
-          isDrill: activeIsDrill,
-        });
-
-        if (currentLesson && currentLesson.lessonNumber > 0) {
-          saveLocalLessonProgress(currentLesson.lessonNumber, snap.score, snap.accuracyPct);
-          localProgress = loadLocalProgressMap();
+        const hits = snap.perfectCount + snap.greatCount + snap.goodCount;
+        if (hits > 0) {
+          playMilestoneChime();
+          practiceStats = recordPracticeSession({
+            title: cleanLessonTitle(currentLesson?.title, currentLesson?.lessonNumber),
+            durationSec: snap.durationMs / 1000,
+            notesHit: hits,
+            combo: snap.maxCombo,
+            score: snap.score,
+            accuracyPct: snap.accuracyPct,
+            speedScale: snap.tempoScale,
+            isDrill: activeIsDrill,
+          });
+          if (currentLesson && currentLesson.lessonNumber > 0) {
+            saveLocalLessonProgress(currentLesson.lessonNumber, snap.score, snap.accuracyPct);
+            localProgress = loadLocalProgressMap();
+          }
         }
       }
 
@@ -517,14 +594,14 @@
         ? midiManager.connectedDevices.map((d) => d.name).join(", ")
         : isIosWebNoMidi
           ? "iOS Web chưa hỗ trợ Web MIDI (dùng Chạm / Mic Beta)"
-          : "Chưa cắm đàn MIDI (hỗ trợ bàn phím Q..P / Z..M)";
+          : "Chưa cắm đàn MIDI (hỗ trợ Q..P / Z..M)";
     });
 
     midiManager.onDevicesChanged = () => {
       isMidiConnected = midiManager.connectedDevices.length > 0;
       midiDevicesText = isMidiConnected
         ? midiManager.connectedDevices.map((d) => d.name).join(", ")
-        : "Đã ngắt đàn MIDI";
+        : "Chưa cắm đàn MIDI (hỗ trợ Q..P / Z..M)";
     };
     midiManager.onNoteOn = (m, v) => controller.handleUserNoteOn(m, v);
     midiManager.onNoteOff = (m) => controller.handleUserNoteOff(m);
@@ -535,16 +612,17 @@
       else controller.handleUserNoteOff(m);
     };
 
+    const unsubAuth = onAuthUserSynced((syncedUser) => {
+      user = syncedUser;
+      if (!syncedUser) rankedEnabled = false;
+    });
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.repeat || e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
-      if (e.code === "Tab" && activeScreen === "stage") {
-        e.preventDefault();
-        playUiClick();
-        ribbonOpen = !ribbonOpen;
-        return;
-      }
       if (e.code === "Escape") {
         if (showCalibrationModal) {
+          window.clearInterval(calibTimer);
+          calibRunning = false;
           showCalibrationModal = false;
           return;
         }
@@ -552,36 +630,70 @@
           showLeaderboardModal = false;
           return;
         }
+        if (activeScreen === "stage") {
+          if (stageHudRef?.closePopovers()) return;
+          if (ribbonOpen) {
+            ribbonOpen = false;
+            return;
+          }
+          playUiClick();
+          exitStage();
+          return;
+        }
         if (activeScreen !== "home") {
           playUiClick();
-          exitStageTo("home");
+          activeScreen = "home";
           return;
         }
       }
-      if (e.code === "Space" && showCalibrationModal && calibRunning) {
-        e.preventDefault();
-        tapCalibrationBeat();
+
+      if (showCalibrationModal) {
+        if (e.code === "Space" && calibRunning) {
+          e.preventDefault();
+          tapCalibrationBeat();
+        }
         return;
       }
-      if (activeScreen !== "stage") return;
+      if (showLeaderboardModal || activeScreen !== "stage") return;
+
+      if (e.code === "Tab") {
+        e.preventDefault();
+        playUiClick();
+        ribbonOpen = !ribbonOpen;
+        return;
+      }
+      if (e.code === "Space" && !hud.freePlayMode) {
+        e.preventDefault();
+        void togglePlay();
+        return;
+      }
+
       const m = MidiInputManager.mapComputerKey(e.key);
-      if (m !== null) controller.handleUserNoteOn(m, 92);
+      if (m !== null && !activeKeyCodes.has(e.code)) {
+        activeKeyCodes.set(e.code, m);
+        controller.handleUserNoteOn(m, 92);
+      }
     };
     const onKeyUp = (e: KeyboardEvent) => {
-      if (activeScreen !== "stage") return;
-      const m = MidiInputManager.mapComputerKey(e.key);
-      if (m !== null) controller.handleUserNoteOff(m);
+      const m = activeKeyCodes.get(e.code);
+      if (m !== undefined) {
+        activeKeyCodes.delete(e.code);
+        controller.handleUserNoteOff(m);
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", releaseAllHeldPcKeys);
 
     const onVisibility = () => {
       if (document.hidden) {
+        releaseAllHeldPcKeys();
         audioEngine.allNotesOff();
         if (hud.playing && hud.mode !== "Listen") controller.pause();
       }
     };
     const onPageHide = () => {
+      releaseAllHeldPcKeys();
       midiManager.restoreLocalControlIfNeeded();
       audioEngine.allNotesOff();
     };
@@ -598,18 +710,25 @@
     user = me;
 
     return () => {
+      unsubAuth();
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", releaseAllHeldPcKeys);
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pagehide", onPageHide);
     };
   });
 
   onDestroy(() => {
+    leaderboardAbort?.abort();
     controller.stopLoop();
     midiManager.restoreLocalControlIfNeeded();
     void audioEngine.dispose();
   });
+
+  const passedCourseCount = $derived(
+    Object.values(localProgress).filter((p) => isLessonPassed(p)).length,
+  );
 </script>
 
 <div class="stage-wrap">
@@ -617,6 +736,7 @@
 
   {#if activeScreen === "stage"}
     <StageHud
+      bind:this={stageHudRef}
       {hud}
       {currentLesson}
       {user}
@@ -634,11 +754,12 @@
       {calibrationOffsetMs}
       {ribbonOpen}
       {rankedResultBanner}
-      onBack={() => exitStageTo("home")}
+      onBack={() => exitStage()}
       onToggleRibbon={() => (ribbonOpen = !ribbonOpen)}
       onTogglePlay={togglePlay}
       onStop={() => controller.stop()}
       onSeek={(ms) => controller.seek(ms)}
+      onSelectSegment={(idx) => controller.selectSegment(idx)}
       onSwitchMode={switchMode}
       onSwitchHands={switchHands}
       onTempoScale={(s) => controller.setTempoScale(s)}
@@ -651,14 +772,19 @@
       onToggleLocalSound={toggleLocalSound}
       onToggleMicMode={toggleMicMode}
       onToggleMetronome={toggleMetronome}
-      onToggleRanked={() => (rankedEnabled = !rankedEnabled)}
+      onToggleRanked={toggleRanked}
       onTogglePedal={() => controller.setSustainPedal(!hud.sustainPedalDown)}
-      onSetLoopStart={() => { controller.loopStartMs = hud.songTimeMs; }}
-      onSetLoopEnd={() => { controller.loopEndMs = Math.max(controller.loopStartMs + 1000, hud.songTimeMs); }}
+      onSetLoopStart={() => {
+        controller.loopStartMs = hud.songTimeMs;
+        controller.loopEndMs = Math.max(controller.loopStartMs + 1000, controller.loopEndMs);
+      }}
+      onSetLoopEnd={() => {
+        controller.loopEndMs = Math.max(controller.loopStartMs + 1000, hud.songTimeMs);
+      }}
       onToggleLoop={() => { controller.loopEnabled = !controller.loopEnabled; }}
       onOpenCalibration={() => (showCalibrationModal = true)}
       onOpenLeaderboard={openLeaderboard}
-      onReplayLesson={() => controller.play()}
+      onReplayLesson={handleReplayLesson}
       onNextLesson={() => {
         if (currentLesson && currentLesson.lessonNumber > 0 && currentLesson.lessonNumber < 100) {
           void launchCourseLesson(currentLesson.lessonNumber + 1, false);
@@ -666,16 +792,17 @@
       }}
       onOpenCourse={() => {
         gymInitialTab = "course";
-        exitStageTo("gym");
+        exitStage("gym");
       }}
     />
   {:else if activeScreen === "home"}
     <HomeView
-      doneCourseCount={Object.keys(localProgress).length}
+      doneCourseCount={passedCourseCount}
       stats={practiceStats}
       {user}
       {googleEnabled}
       {midiDevicesText}
+      {isMidiConnected}
       onOpenBrowser={() => (activeScreen = "browser")}
       onOpenCourse={() => { gymInitialTab = "course"; activeScreen = "gym"; }}
       onOpenDailyDrills={() => { gymInitialTab = "drills"; activeScreen = "gym"; }}
@@ -738,27 +865,60 @@
   {/if}
 
   {#if (activeScreen === "stage" && hud.audioSuspendedWarning) || toastMessage}
-    <button type="button" class="banner-toast" onclick={() => void ensureAudioInitialized(micModeActive)}>
-      {activeScreen === "stage" && hud.audioSuspendedWarning
-        ? "🔇 Nhấn bất kỳ đâu trên màn hình để trình duyệt bật âm thanh Piano!"
-        : toastMessage}
+    <button
+      type="button"
+      class="banner-toast"
+      onclick={() => {
+        if (activeScreen === "stage" && hud.audioSuspendedWarning) {
+          void ensureAudioInitialized(micModeActive);
+        } else {
+          toastMessage = null;
+        }
+      }}
+    >
+      {#if activeScreen === "stage" && hud.audioSuspendedWarning}
+        <Icon name="warning" size={14} /> Nhấn bất kỳ đâu trên màn hình để trình duyệt bật âm thanh Piano!
+      {:else}
+        {toastMessage}
+      {/if}
     </button>
   {/if}
 
-  <!-- Tap-to-Sync Audio Calibration Modal -->
   {#if showCalibrationModal}
-    <div class="modal-backdrop">
+    <div
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      tabindex="-1"
+      onclick={(e) => {
+        if (e.target === e.currentTarget) {
+          window.clearInterval(calibTimer);
+          calibRunning = false;
+          showCalibrationModal = false;
+        }
+      }}
+      onkeydown={(e) => {
+        if (e.key === "Escape") {
+          window.clearInterval(calibTimer);
+          calibRunning = false;
+          showCalibrationModal = false;
+        }
+      }}
+    >
       <div class="glass modal-box" style="width:min(520px,100%);">
-        <h3>⏱ Cân chỉnh độ trễ Âm thanh / Bluetooth</h3>
-        <p class="muted" style="font-size:13px;margin:8px 0;">
+        <h3 style="display:flex;align-items:center;gap:8px;">
+          <Icon name="clock" size={18} /> Cân chỉnh độ trễ Âm thanh / Bluetooth
+        </h3>
+        <p class="muted" style="font-size:13px;margin:8px 0;line-height:1.45;">
           Nếu dùng tai nghe Bluetooth, độ trễ sóng thường từ 100–200ms. Bấm "Bắt đầu đo", lắng nghe 4 nhịp làm quen rồi gõ <b>Space</b> (hoặc chạm nút Gõ nhịp) khớp theo 8 tiếng tíc tiếp theo.
         </p>
         <div style="display:flex;gap:10px;margin:14px 0;align-items:center;">
-          <button class="primary" onclick={startAudioCalibration} disabled={calibRunning}>
-            {calibRunning ? `Đang phát nhịp ${calibStep}/12...` : "▶ Bắt đầu đo (Thuần âm thanh)"}
+          <button type="button" class="primary" onclick={startAudioCalibration} disabled={calibRunning}>
+            <Icon name="play" size={13} />
+            {calibRunning ? `Đang phát nhịp ${calibStep}/12...` : "Bắt đầu đo (Thuần âm thanh)"}
           </button>
           {#if calibRunning}
-            <button class="active" onclick={tapCalibrationBeat}>🥁 Gõ theo nhịp (Space)</button>
+            <button type="button" class="active" onclick={tapCalibrationBeat}>Gõ theo nhịp (Space)</button>
           {/if}
         </div>
         <label style="display:block;font-size:13px;margin-top:8px;">
@@ -770,23 +930,41 @@
             step="5"
             bind:value={calibrationOffsetMs}
             oninput={() => (controller.calibrationOffsetMs = calibrationOffsetMs)}
-            style="width:100%;margin-top:6px;"
+            style="width:100%;margin-top:8px;"
           />
         </label>
         <div style="display:flex;justify-content:flex-end;margin-top:16px;">
-          <button onclick={() => { window.clearInterval(calibTimer); calibRunning = false; showCalibrationModal = false; }}>Đóng</button>
+          <button type="button" onclick={() => { window.clearInterval(calibTimer); calibRunning = false; showCalibrationModal = false; }}>Đóng</button>
         </div>
       </div>
     </div>
   {/if}
 
-  <!-- Leaderboard Modal -->
   {#if showLeaderboardModal}
-    <div class="modal-backdrop">
+    <div
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      tabindex="-1"
+      onclick={(e) => {
+        if (e.target === e.currentTarget) {
+          leaderboardAbort?.abort();
+          showLeaderboardModal = false;
+        }
+      }}
+      onkeydown={(e) => {
+        if (e.key === "Escape") {
+          leaderboardAbort?.abort();
+          showLeaderboardModal = false;
+        }
+      }}
+    >
       <div class="glass modal-box">
         <div style="display:flex;justify-content:space-between;align-items:center;">
-          <h3>🏅 Bảng xếp hạng · Bài {currentLesson && currentLesson.lessonNumber > 0 ? currentLesson.lessonNumber : 1}</h3>
-          <button onclick={() => { playUiClick(); showLeaderboardModal = false; }}>Đóng</button>
+          <h3 style="display:flex;align-items:center;gap:8px;">
+            <Icon name="medal" size={18} /> Bảng xếp hạng · Bài {currentLesson && currentLesson.lessonNumber > 0 ? currentLesson.lessonNumber : 1}
+          </h3>
+          <button type="button" onclick={() => { playUiClick(); leaderboardAbort?.abort(); showLeaderboardModal = false; }}>Đóng</button>
         </div>
         <div style="margin-top:12px;display:flex;flex-direction:column;gap:8px;">
           {#if leaderboardEntries.length === 0}

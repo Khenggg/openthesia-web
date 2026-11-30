@@ -65,16 +65,16 @@ export async function verifyHmacPayload<T>(token: string, secret: string): Promi
   const parts = token.split(".");
   if (parts.length !== 2) return null;
   const [body, sigB64] = parts as [string, string];
-  const key = await crypto.subtle.importKey(
-    "raw",
-    te.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["verify"],
-  );
-  const valid = await crypto.subtle.verify("HMAC", key, asBufferSource(fromBase64Url(sigB64)), te.encode(body));
-  if (!valid) return null;
   try {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      te.encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["verify"],
+    );
+    const valid = await crypto.subtle.verify("HMAC", key, asBufferSource(fromBase64Url(sigB64)), te.encode(body));
+    if (!valid) return null;
     return JSON.parse(td.decode(fromBase64Url(body))) as T;
   } catch {
     return null;

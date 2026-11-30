@@ -234,8 +234,8 @@ export function verifyAndScoreReplay(
   const accuracyBp = Math.min(10000, Math.round(weightedSum / denom));
 
   let suspiciousFlags = flags & REPLAY_FLAG_VIRTUAL_MIDI;
-  if (noteCount >= 16 && zeroJitterHits === noteCount) {
-    // 100% sub-3ms machine accuracy flagged for review
+  if (mode === 1 && noteCount >= 16 && zeroJitterHits === noteCount) {
+    // 100% sub-3ms machine accuracy in Rhythm mode flagged for review
     suspiciousFlags |= 1 << 2;
   }
 

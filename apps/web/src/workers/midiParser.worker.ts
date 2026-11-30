@@ -162,6 +162,8 @@ self.onmessage = (ev: MessageEvent<{ buffer: ArrayBuffer; fileName: string }>) =
       }
     }
 
+    notes.sort((a, b) => a.startMs - b.startMs || a.midi - b.midi);
+
     const clusters: Array<{ timeMs: number; pitches: number[] }> = [];
     for (let i = 0; i < notes.length; ) {
       const anchor = notes[i]!.startMs;

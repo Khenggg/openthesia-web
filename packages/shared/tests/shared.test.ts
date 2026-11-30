@@ -35,6 +35,11 @@ describe("Openthesia Shared Curriculum, WaitMode & Anti-Cheat Replay", () => {
     expect(matcher.onNoteOn(60).clusterCompleted).toBe(false);
     // Repeated press without NoteOff is ignored
     expect(matcher.onNoteOn(60).matched).toBe(false);
+    // Releasing C4 and re-tapping C4 BEFORE E4 completes must NOT duplicate hit/score
+    matcher.onNoteOff(60);
+    const reTap = matcher.onNoteOn(60);
+    expect(reTap.matched).toBe(false);
+    expect(reTap.wrongKey).toBe(false);
     // Wrong key flagged cleanly
     expect(matcher.onNoteOn(61).wrongKey).toBe(true);
     // Complete first chord with E4
@@ -90,6 +95,24 @@ describe("Openthesia Shared Curriculum, WaitMode & Anti-Cheat Replay", () => {
     const botRes = verifyAndScoreReplay(botBin, 100, OFFICIAL_CHARTS[100]!);
     expect(botRes.ok).toBe(true);
     expect(botRes.suspiciousFlags).toBe(REPLAY_FLAG_VIRTUAL_MIDI | (1 << 2));
+
+    // Wait mode (mode: 0) with exact note timestamps must NOT falsely trigger zeroJitterHits bot flag
+    const waitBin = encodeReplayBinary({
+      lessonNumber: 100,
+      mode: 0,
+      flags: 0,
+      durationMs: OFFICIAL_CHARTS[100]!.durationMs,
+      chartSha256: OFFICIAL_CHARTS[100]!.chartSha256,
+      events: OFFICIAL_CHARTS[100]!.notes.map(([t, p, v]) => ({
+        timeMs: t,
+        pitch: p,
+        velocity: v,
+        isNoteOn: true,
+      })),
+    });
+    const waitRes = verifyAndScoreReplay(waitBin, 100, OFFICIAL_CHARTS[100]!);
+    expect(waitRes.ok).toBe(true);
+    expect(waitRes.suspiciousFlags).toBe(0);
   });
 
   it("rejects Mic Mode in Ranked, oversized payloads, and tampered chart hashes", () => {

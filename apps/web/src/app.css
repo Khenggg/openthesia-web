@@ -1,17 +1,18 @@
 :root {
   color-scheme: dark;
   --bg: #080d22;
-  --panel: rgba(14, 21, 53, 0.88);
+  --panel: rgba(12, 18, 48, 0.84);
   --border: rgba(109, 116, 200, 0.45);
   --text: #f8fafc;
   --muted: #94a3b8;
   --cyan: #38bdf8;
-  --violet: #8b5cf6;
+  --violet: #a78bfa;
   --gold: #facc15;
   --teal: #2dd4bf;
   --green: #22c55e;
   --amber: #f59e0b;
-  font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --keyboard-h: clamp(108px, 24vh, 200px);
+  font-family: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
 }
 
 * {
@@ -30,6 +31,11 @@ html, body, #app {
   -webkit-user-select: none;
 }
 
+:focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 2px;
+}
+
 /* Custom Twilight Scrollbars */
 ::-webkit-scrollbar {
   width: 9px;
@@ -46,7 +52,7 @@ html, body, #app {
   background: rgba(73, 89, 153, 0.95);
 }
 
-button, a.btn {
+button, a.btn, label.btn {
   font: inherit;
   cursor: pointer;
   border: 1px solid var(--border);
@@ -60,12 +66,12 @@ button, a.btn {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  transition: transform 0.1s ease, background 0.15s ease, border-color 0.15s ease;
+  transition: transform 0.1s ease, background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
-button:hover, a.btn:hover {
+button:hover, a.btn:hover, label.btn:hover {
   background: rgba(40, 55, 112, 0.95);
-  border-color: rgba(56, 189, 248, 0.6);
+  border-color: rgba(56, 189, 248, 0.65);
 }
 
 button.primary, a.btn.primary {
@@ -79,11 +85,93 @@ button.active {
   color: #e0f2fe;
 }
 
+select, input[type="number"], input[type="search"] {
+  background: rgba(10, 15, 38, 0.94);
+  color: #f8fafc;
+  border: 1px solid rgba(109, 116, 200, 0.45);
+  border-radius: 8px;
+}
+
+select option {
+  background: #0b1128;
+  color: #f8fafc;
+}
+
+/* Custom Twilight Range Slider */
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(42, 56, 108, 0.85);
+  outline: none;
+  cursor: pointer;
+}
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #38bdf8;
+  border: 2px solid #e0f2fe;
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.7);
+}
+input[type="range"]::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #38bdf8;
+  border: 2px solid #e0f2fe;
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.7);
+}
+
+/* Accessible Twilight Switch */
+.toggle-switch {
+  position: relative;
+  width: 48px;
+  height: 26px;
+  padding: 0;
+  border-radius: 999px;
+  background: rgba(30, 41, 82, 0.92);
+  border: 1px solid rgba(109, 116, 200, 0.55);
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+.toggle-switch[aria-checked="true"] {
+  background: linear-gradient(135deg, #0ea5e9, #14b8a6);
+  border-color: #38bdf8;
+}
+.toggle-thumb {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #f8fafc;
+  transform: translateX(3px);
+  transition: transform 0.16s ease;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+.toggle-switch[aria-checked="true"] .toggle-thumb {
+  transform: translateX(24px);
+}
+
 .pill-btn {
   padding: 7px 14px;
   border-radius: 9px;
-  background: rgba(22, 32, 72, 0.88);
+  background: rgba(20, 29, 68, 0.88);
   border-color: rgba(109, 116, 200, 0.5);
+}
+
+/* Unified Twilight Concert Hall Backdrop (shares lush hall atmosphere across Home, Gym, Settings, Browser) */
+.twilight-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  background:
+    radial-gradient(circle at 50% 24%, rgba(12, 19, 50, 0.54) 0%, rgba(7, 11, 30, 0.78) 68%, rgba(5, 8, 22, 0.90) 100%),
+    url("/assets/stage_concert_hall.webp") center/cover no-repeat;
 }
 
 .glass {
@@ -119,7 +207,7 @@ canvas.stage-canvas {
   color: var(--gold);
   font-weight: 700;
   font-size: 13px;
-  z-index: 60;
+  z-index: 80;
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.5);
 }
 

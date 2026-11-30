@@ -58,6 +58,12 @@ export class WaitModeMatcher {
       return { matched: false, clusterCompleted: false, wrongKey: true };
     }
 
+    // Prevent infinite score/combo farm on multi-note chords by ignoring re-taps of an already-satisfied pitch
+    if (this.satisfiedInCluster.has(midi)) {
+      this.keyMustReleaseBeforeReuse.add(midi);
+      return { matched: false, clusterCompleted: false, wrongKey: false };
+    }
+
     this.satisfiedInCluster.add(midi);
     this.keyMustReleaseBeforeReuse.add(midi);
 

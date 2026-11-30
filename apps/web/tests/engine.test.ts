@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { exportProgressJson, importProgressJson, loadLocalProgressMap } from "../src/api/client";
+import {
+  exportProgressJson,
+  importProgressJson,
+  isLessonPassed,
+  loadLocalProgressMap,
+  recordPracticeSession,
+  saveLocalLessonProgress,
+} from "../src/api/client";
 import { getDprBucket } from "../src/engine/badgeAtlas";
 import { DAILY_DRILLS, generateDrillLesson, getDailyRoutine } from "../src/engine/drillGenerator";
 
@@ -11,7 +18,7 @@ describe("Frontend Engine Helpers & Local-First Progress Store", () => {
     expect(getDprBucket(3)).toBe(3);
   });
 
-  it("exports and imports local progress JSON safely without server dependency", () => {
+  it("exports and imports local progress JSON safely and enforces pass threshold + best grade", () => {
     const store = new Map<string, string>();
     Object.defineProperty(globalThis, "localStorage", {
       value: {
@@ -21,6 +28,10 @@ describe("Frontend Engine Helpers & Local-First Progress Store", () => {
       },
       configurable: true,
     });
+
+    // Zero-star / 0% run must NEVER mark a lesson as passed
+    saveLocalLessonProgress(1, 0, 0);
+    expect(isLessonPassed(loadLocalProgressMap()[1])).toBe(false);
 
     const sample = JSON.stringify({
       version: 1,
@@ -32,8 +43,14 @@ describe("Frontend Engine Helpers & Local-First Progress Store", () => {
     expect(importProgressJson(sample)).toBe(2);
     const loaded = loadLocalProgressMap();
     expect(loaded[100]!.bestScore).toBe(98500);
+    expect(isLessonPassed(loaded[1])).toBe(true);
     const exported = JSON.parse(exportProgressJson()) as { progress: Record<string, { stars: number }> };
     expect(exported.progress["1"]!.stars).toBe(3);
+
+    // Practice stats must preserve highest grade across replays
+    recordPracticeSession({ title: "Test Song", durationSec: 30, notesHit: 10, combo: 10, score: 3000, accuracyPct: 98, speedScale: 1 });
+    const afterWorse = recordPracticeSession({ title: "Test Song", durationSec: 30, notesHit: 10, combo: 2, score: 900, accuracyPct: 55, speedScale: 1 });
+    expect(afterWorse.recentSong!.bestGrade).toBe("S");
   });
 
   it("generates all 12 daily finger drills and daily routine cleanly", () => {
