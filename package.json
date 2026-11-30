@@ -1,0 +1,20 @@
+{
+  "name": "openthesia-web",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "packageManager": "pnpm@12.14.0",
+  "scripts": {
+    "build:wasm": "cargo build --manifest-path crates/piano-dsp/Cargo.toml --target wasm32-unknown-unknown --release && node -e \"require('fs').mkdirSync('apps/web/public/wasm',{recursive:true});require('fs').copyFileSync('crates/piano-dsp/target/wasm32-unknown-unknown/release/piano_dsp.wasm','apps/web/public/wasm/piano_dsp.wasm')\"",
+    "build": "pnpm --filter @openthesia/shared build && pnpm --filter @openthesia/web build",
+    "test:rust": "cargo test --manifest-path crates/piano-dsp/Cargo.toml",
+    "test": "pnpm --filter @openthesia/shared test && pnpm --filter @openthesia/api test && pnpm --filter @openthesia/web test",
+    "dev:api": "pnpm --filter @openthesia/api dev",
+    "dev:web": "pnpm --filter @openthesia/web dev",
+    "deploy": "pnpm build && pnpm --filter @openthesia/api deploy"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

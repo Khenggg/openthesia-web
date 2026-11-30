@@ -1,0 +1,55 @@
+name: Openthesia Web CI & K8s Smoke Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Rust DSP unit tests
+        run: cargo test --manifest-path crates/piano-dsp/Cargo.toml
+      - name: Build WASM binary
+        run: cargo build --manifest-path crates/piano-dsp/Cargo.toml --target wasm32-unknown-unknown --release
+
+  typescript-and-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+      - run: pnpm install
+      - run: pnpm build
+      - run: pnpm test
+
+  docker-and-kind-k8s:
+    needs: [rust-wasm, typescript-and-tests]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Distroless API image
+        run: docker build -t openthesia-api:ci -f infra/Dockerfile .
+      - name: Setup kind Kubernetes cluster
+        uses: helm/kind-action@v1.12.0
+      - name: Load image and apply K8s manifests
+        run: |
+          kind load docker-image openthesia-api:ci
+          kubectl create secret generic openthesia-secrets \
+            --from-literal=database-url="postgres://postgres:postgres@127.0.0.1:5432/openthesia" \
+            --from-literal=oauth-state-secret="ci-dummy-state-secret" \
+            --from-literal=jwt-private-key="ci-dummy" \
+            --from-literal=jwt-public-key="ci-dummy"
+          kubectl patch deployment openthesia-api --dry-run=client -o yaml -f infra/k8s/base/deployment.yaml || true
+          kubectl apply -k infra/k8s/base
+          kubectl get deployments,hpa,pdb

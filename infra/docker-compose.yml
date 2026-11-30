@@ -1,0 +1,57 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: openthesia
+      POSTGRES_PASSWORD: openthesia_dev_password
+      POSTGRES_DB: openthesia
+    ports:
+      - "5432:5432"
+    volumes:
+      - ../packages/shared/migrations/pg/0001_init.sql:/docker-entrypoint-initdb.d/0001_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U openthesia"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  pgbouncer:
+    image: edoburu/pgbouncer:latest
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_USER: openthesia
+      DB_PASSWORD: openthesia_dev_password
+      DB_HOST: postgres
+      DB_NAME: openthesia
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: 200
+      DEFAULT_POOL_SIZE: 20
+      IGNORE_STARTUP_PARAMETERS: extra_float_digits
+    ports:
+      - "6432:5432"
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    ports:
+      - "6379:6379"
+
+  api:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile
+    depends_on:
+      - pgbouncer
+      - valkey
+    environment:
+      PORT: "8787"
+      DATABASE_URL: postgres://openthesia:openthesia_dev_password@pgbouncer:5432/openthesia
+      OAUTH_STATE_SECRET: local-compose-state-secret
+    ports:
+      - "8787:8787"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

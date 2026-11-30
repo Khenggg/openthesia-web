@@ -1,0 +1,16 @@
+{
+  "name": "Openthesia Web — Twilight Concert Piano",
+  "short_name": "Openthesia",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b0f24",
+  "theme_color": "#0b0f24",
+  "icons": [
+    {
+      "src": "/assets/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
