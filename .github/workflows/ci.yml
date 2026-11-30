@@ -40,14 +40,15 @@ jobs:
         run: docker build -t openthesia-api:ci -f infra/Dockerfile .
       - name: Setup kind Kubernetes cluster
         uses: helm/kind-action@v1.12.0
+        with:
+          cluster_name: kind
       - name: Load image and apply K8s manifests
         run: |
-          kind load docker-image openthesia-api:ci
+          kind load docker-image openthesia-api:ci --name kind
           kubectl create secret generic openthesia-secrets \
             --from-literal=database-url="postgres://postgres:postgres@127.0.0.1:5432/openthesia" \
             --from-literal=oauth-state-secret="ci-dummy-state-secret" \
             --from-literal=jwt-private-key="ci-dummy" \
             --from-literal=jwt-public-key="ci-dummy"
-          kubectl patch deployment openthesia-api --dry-run=client -o yaml -f infra/k8s/base/deployment.yaml || true
           kubectl apply -k infra/k8s/base
           kubectl get deployments,hpa,pdb
